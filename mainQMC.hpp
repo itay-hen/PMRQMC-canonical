@@ -20,6 +20,9 @@
 #include<algorithm>
 #include<csignal>
 #include<bitset>
+#include<vector>
+#include<sstream>
+#include<string>
 #include"divdiff.hpp"
 #include"hamiltonian.hpp" // use a header file, which defines the Hamiltonian and the custom observables
 #include"parameters.hpp"  // parameters of the simulation such as the number of Monte-Carlo updates
@@ -65,6 +68,11 @@ double in_bin_sum[N_all_observables];
 double bin_mean[N_all_observables][Nbins];
 double in_bin_sum_sgn;
 double bin_mean_sgn[Nbins];
+double in_bin_sum_q = 0, bin_mean_q[Nbins];   // per-bin mean of q (diagnostics)
+#ifdef MEASURE_CUSTOM_OBSERVABLES
+unsigned long long obs_fired[Nobservables]; // number of measurements at which an off-diagonal term of observable n fired
+#endif
+double in_bin_sum_m2 = 0, bin_mean_m2[Nbins]; // per-bin mean of (Sz-magnetization per site)^2
 
 int q;
 int q_saved;
@@ -112,6 +120,9 @@ int save_data_flag = 0, mpi_rank = 0, mpi_size = 0, resume_calc = 0;
 #define fout(obj) { foutput.write((char *)& obj, sizeof(obj)); }
 #define fin(obj)  { finput.read((char *)& obj, sizeof(obj)); }
 
+#ifdef DEFECT
+void stage_save();
+#endif
 void save_QMC_data(int printout = 1){
 	if(printout) std::cout<<"SIGTERM signal detected. Saving unfinished calculation...";
 	char fname[100]; if(mpi_size>0) sprintf(fname,"qmc_data_%d.dat",mpi_rank); else sprintf(fname,"qmc_data.dat");
@@ -125,13 +136,21 @@ void save_QMC_data(int printout = 1){
 	fout(Energies); fout(Energies_backup); fout(eoccupied); fout(currEnergy); fout(valid_observable);
 	fout(currD); fout(old_currD); fout(currD_partial); fout(zero); fout(currWeight); fout(step); fout(measurement_step); 
 	fout(rng_seed); fout(meanq); fout(maxq);
+#ifdef MEASURE_CUSTOM_OBSERVABLES
+	fout(obs_fired);
+#endif
+	fout(bin_mean_q); fout(bin_mean_m2); fout(in_bin_sum_q); fout(in_bin_sum_m2);
 #ifdef MPI_VERSION
 	elapsed = MPI_Wtime() - start_time;
 #else
 	elapsed = (double)clock() / CLOCKS_PER_SEC - start_time;
 #endif
 	fout(elapsed);
-	foutput.close(); if(printout) std::cout<<"done"<<std::endl; fflush(stdout);
+	foutput.close();
+#ifdef DEFECT
+	stage_save();
+#endif
+	if(printout) std::cout<<"done"<<std::endl; fflush(stdout);
 }
 
 int check_QMC_data(){
@@ -167,7 +186,12 @@ void load_QMC_data(){
 		fin(Sq); fin(Sq_backup); fin(Sq_subseq); fin(Sq_gaps);
 		fin(Energies); fin(Energies_backup); fin(eoccupied); fin(currEnergy); fin(valid_observable);
 		fin(currD); fin(old_currD); fin(currD_partial); fin(zero); fin(currWeight); fin(step); fin(measurement_step); 
-		fin(rng_seed); fin(meanq); fin(maxq); fin(elapsed); if(finput.gcount()==0) elapsed = 0;
+		fin(rng_seed); fin(meanq); fin(maxq);
+#ifdef MEASURE_CUSTOM_OBSERVABLES
+		fin(obs_fired);
+#endif
+		fin(bin_mean_q); fin(bin_mean_m2); fin(in_bin_sum_q); fin(in_bin_sum_m2);
+		fin(elapsed); if(finput.gcount()==0) elapsed = 0;
 		finput.close(); start_time -= elapsed;
 		if(mpi_size > 0){
 			if(TstepsFinished){
@@ -217,6 +241,61 @@ void load_QMC_data(){
 	}
 }
 
+void write_config(const char* fname){ // basis state and operator sequence, for annealing between temperatures
+	std::ofstream f(fname); f << lattice.to_string() << " " << q; for(int i=0;i<q;i++) f << " " << Sq[i]; f << std::endl;
+}
+
+
+int read_config(const char* fname, int repeat = 1){ // returns 1 if a configuration was read; repeat > 1 concatenates the sequence
+	std::ifstream f(fname); if(!f.good()) return 0;
+	std::string bits; int qq; f >> bits >> qq; if(!f.good() || (int)bits.size() != N || qq*repeat >= qmax) return 0;
+	lattice = std::bitset<N>(bits); z = lattice;
+	for(int i=0;i<qq;i++) f >> Sq[i];
+	for(int r=1;r<repeat;r++) for(int i=0;i<qq;i++) Sq[r*qq+i] = Sq[i];
+	q = qq*repeat; return 1;
+}
+
+#ifdef DEFECT
+// Defect ensemble Z_tau = sum_y <P_tau y| e^{-beta H} |y>: walks from y = lattice to P_tau y (Section 5 of the note).
+// defect.txt: line 1 = a word (operator indices) whose product is P_tau; further lines "name zmask phase"
+// (zmask: char k = qubit k, '1' where the target string has Y or Z) for the diagonal factors measured here.
+std::bitset<N> defect_tau; std::vector<int> defect_word;
+struct DTarget{ std::string name; std::bitset<N> zm; double phase; };
+std::vector<DTarget> dtargets;
+double st_in_sgn = 0, st_in_q = 0, st_in_X[Nop], st_in_X2[Nop], st_in_hit[Nop], st_in_A[Nop], st_in_Xp[Nop], st_rot_maxerr = 0;
+divdiff* drot;
+std::vector<double> st_in_T;
+std::vector<std::vector<double>> st_rows;
+void defect_read(){
+	std::ifstream f("defect.txt"); if(!f.good()){ std::cout << "Error: defect.txt not found" << std::endl; exit(1); }
+	std::string line; std::getline(f,line); std::istringstream is(line); int k;
+	defect_tau = 0; while(is >> k){ defect_word.push_back(k); defect_tau ^= P_matrix[k]; }
+	std::string nm, zs; double ph;
+	while(f >> nm >> zs >> ph){ DTarget t; t.name = nm; t.zm = 0; for(int i=0;i<N && i<(int)zs.size();i++) if(zs[i]=='1') t.zm.set(i); t.phase = ph; dtargets.push_back(t); }
+	st_in_T.assign(dtargets.size(),0); for(k=0;k<Nop;k++) st_in_X[k] = st_in_X2[k] = st_in_hit[k] = st_in_A[k] = st_in_Xp[k] = 0;
+	std::cout << "Defect ensemble: |tau| = " << defect_tau.count() << ", word length " << defect_word.size() << ", " << dtargets.size() << " diagonal targets" << std::endl;
+}
+std::string stage_ckpt_name(){ // per-rank file under MPI, like qmc_data_<rank>.dat; serial runs keep stage_ckpt.txt
+	return mpi_size > 0 ? "stage_ckpt_" + std::to_string(mpi_rank) + ".txt" : std::string("stage_ckpt.txt"); }
+void stage_save(){ // text checkpoint of the stage accumulators (completed bins and the current partial bin)
+	std::ofstream f(stage_ckpt_name()); f << std::setprecision(17);
+	f << st_in_sgn << " " << st_in_q;
+	for(int k=0;k<Nop;k++) f << " " << st_in_X[k] << " " << st_in_X2[k] << " " << st_in_hit[k] << " " << st_in_A[k] << " " << st_in_Xp[k];
+	for(double v : st_in_T) f << " " << v;
+	f << "\n" << st_rows.size() << "\n";
+	for(auto& r : st_rows){ f << r.size(); for(double v : r) f << " " << v; f << "\n"; }
+}
+void stage_load(){
+	std::ifstream f(stage_ckpt_name()); if(!f.good()){ std::cout << "Error: " << stage_ckpt_name() << " missing" << std::endl; exit(1); }
+	f >> st_in_sgn >> st_in_q;
+	for(int k=0;k<Nop;k++) f >> st_in_X[k] >> st_in_X2[k] >> st_in_hit[k] >> st_in_A[k] >> st_in_Xp[k];
+	for(auto& v : st_in_T) f >> v;
+	size_t n, m; f >> n; st_rows.assign(n, std::vector<double>());
+	for(size_t i=0;i<n;i++){ f >> m; st_rows[i].resize(m); for(size_t j=0;j<m;j++) f >> st_rows[i][j]; }
+	std::cout << "Stage accumulators restored: " << n << " completed bins" << std::endl;
+}
+#endif
+
 double CalcEnergy(){ // calculate the energy <z | D_0 | z> of a given configuration of spins
 	std::complex<double> sum = 0;
 	for(int i=0;i<D0_size;i++) sum -= double(2*(int((D0_product[i] & (~lattice)).count())%2)-1) * D0_coeff[i];
@@ -245,6 +324,9 @@ void GetEnergies(){
 		currD_partial[i+1] = currD;
 	}
 	Energies[q] = CalcEnergy(); currEnergy = Energies[0];
+#ifdef DEFECT
+	lattice ^= defect_tau; // open walk: z_q = P_tau z_0, so undo the defect to return to the base state
+#endif
 #ifdef WORM_UPDATE
 	lattice ^= z; distance_from_identity = lattice.count();
 	lattice = z;
@@ -337,7 +419,14 @@ void init(){
 	int i,j; double curr2=1; ExExFloat curr1; beta_pow_factorial[0] = curr1; factorial[0] = curr2;
 	for(q=1;q<qmax;q++){ curr1*=(-double(beta))/q; curr2*=q; beta_pow_factorial[q] = curr1; factorial[q] = curr2;}
 	zero -= zero;
-	lattice = 0; for(i=N-1;i>=0;i--) if(dice2(rng)) lattice.set(i); z = lattice; q=0;
+	lattice = 0; for(i=N-1;i>=0;i--) if(dice2(rng)) lattice.set(i);
+#ifdef INIT_SZ0
+	{ // random initial state with exactly N/2 up spins (Sz = 0 sector)
+		int perm_[N]; for(i=0;i<N;i++) perm_[i] = i; std::shuffle(perm_,perm_+N,rng);
+		lattice = 0; for(i=0;i<N/2;i++) lattice.set(perm_[i]);
+	}
+#endif
+	z = lattice; q=0;
 	currWeight = GetWeight();
 	for(i=0;i<Ncycles;i++) cycle_len[i] = cycles[i].count();
 	cycle_min_len = 64; for(i=0;i<Ncycles;i++) cycle_min_len = min(cycle_min_len,cycle_len[i]);
@@ -378,6 +467,25 @@ void init(){
 	valid_observable[Nobservables + 7] = 1;
 #endif
 }
+
+#ifdef DEFECT
+int defect_insert(){ // rotate the closed walk to a random base point z_m (always valid), then append the defect word
+	std::vector<int> w = defect_word; int L = w.size(), i, m, q0 = q;
+	if(q0 + L >= qmax) return 0;
+	std::bitset<N> lat0 = lattice; memcpy(Sq_saved,Sq,q0*sizeof(int));
+	for(int att=0; att<1000000; att++){
+		std::shuffle(w.begin(),w.end(),rng);
+		lattice = lat0;
+		if(q0 == 0){ std::string b = lattice.to_string(); std::shuffle(b.begin(),b.end(),rng); lattice = std::bitset<N>(b); m = 0; }
+		else{ m = int(val(rng)*q0); for(i=0;i<m;i++) ApplyOperator(Sq_saved[i]); }
+		for(i=0;i<q0;i++) Sq[i] = Sq_saved[(i+m)%q0];
+		for(i=0;i<L;i++) Sq[q0+i] = w[i]; q = q0 + L; z = lattice;
+		currWeight = GetWeight(); if(REALW(currD) != 0) return 1;
+	}
+	lattice = lat0; z = lattice; memcpy(Sq,Sq_saved,q0*sizeof(int)); q = q0; currWeight = GetWeight();
+	return 0;
+}
+#endif
 
 double Metropolis(ExExFloat newWeight){
 	return min(1.0,fabs((newWeight/currWeight).get_double()));
@@ -624,7 +732,20 @@ void update(){
 			memcpy(cycles_used,cycles_used_backup,Ncycles*sizeof(int));
 			currWeight = UpdateWeight();
 		}
-	} else if(v < 0.9 && q>=2){ // attempting a block swap
+	}
+#ifdef DEFECT
+	else if(v < 0.9 && q>=1){ // cyclic rotation of an open walk: the base moves to the k-th point of the doubled cycle
+		int k = 1 + int(val(rng)*(2*q-1)); // k in 1..2q-1, so the proposal is symmetric (inverse of k is 2q-k)
+		lattice_backup = lattice; memcpy(Sq_backup,Sq,q*sizeof(int));
+		if(k >= q){ lattice ^= defect_tau; k -= q; }
+		for(i=0;i<k;i++) ApplyOperator(Sq_backup[i]);
+		for(i=0;i<q;i++) Sq[i] = Sq_backup[(i+k)%q];
+		newWeight = GetWeight();
+		if(REALW(currD) != 0 && val(rng) < Metropolis(newWeight)){ z = lattice; currWeight = newWeight; }
+		else{ lattice = lattice_backup; z = lattice; memcpy(Sq,Sq_backup,q*sizeof(int)); currWeight = GetWeight(); }
+	}
+#else
+	else if(v < 0.9 && q>=2){ // attempting a block swap
 		m = q==2 ? 0 : int(val(rng)*(q-1)); // m is between 0 and (q-2)
 		oldE = currEnergy; for(i=0;i<=m;i++) ApplyOperator(Sq[i]);
 		for(i=0;i<=m;i++)  Sq_backup[q-1-m+i] = Sq[i];
@@ -638,7 +759,12 @@ void update(){
 			lattice = z; memcpy(Sq,Sq_backup,q*sizeof(int));
 			memcpy(Energies,Energies_backup,(q+1)*sizeof(double));
 		}
-	} else{ // flip of a random spin
+	}
+#endif
+	else{ // flip of a random spin
+#ifdef NO_SPIN_FLIP
+		return; // sample a fixed Sz sector (single flips change Sz); use with INIT_SZ0
+#endif
 		p = diceN(rng);	lattice.flip(p); newWeight = UpdateWeight();
 		if(val(rng) < Metropolis(newWeight)) { z = lattice; currWeight = newWeight;}
 			else { lattice.flip(p); currWeight = UpdateWeight();}
@@ -660,6 +786,153 @@ std::complex<double> calc_MD(int n, int k){ // calculate d_k = <z | MD_k | z> fo
 	for(int i=0;i<MD_size[n][k];i++) sum -= double(2*(int((MD_product[n][k][i] & (~lattice)).count())%2)-1) * MD_coeff[n][k][i];
 	return sum;
 }
+
+
+#ifndef PUBLIC_ESTIMATOR
+//
+// Word-marginalized (Rao-Blackwellized) estimator, Theorem 3 of the canonical-estimator note.
+// For an off-diagonal term A~(y) P_sigma of observable n, with window length L = minimal word length of sigma,
+// on the event z_{q-L} = P_sigma z_q:
+//     X_RB = Re(V_pi A~(y)) f[pi] / sum_{v in W_L(x->y)} Re(V_pi V_v) f[pi u v],
+// where pi is the prefix walk (first q-L+1 states), y = z_q (= lattice), x = z_{q-L}, and v runs over ALL walks
+// of length L from x to y built from Hamiltonian permutations with nonzero D at every step.
+// The words (operator sequences of length L whose product is P_sigma) are found once at start-up and stored in a trie.
+// Compile with -DPUBLIC_ESTIMATOR to recover the original single-word estimator.
+//
+#ifdef ABS_WEIGHTS
+#error "The word-marginalized estimator is implemented for REALW = std::real only"
+#endif
+#ifndef RB_MAX_WORDS
+#define RB_MAX_WORDS 2000000
+#endif
+#include<vector>
+#include<sstream>
+// A term may carry several window lengths ("levels") L_1 < L_2 < ...: the minimal word length, plus optional
+// longer ones listed in rb_levels.txt (lines "Oxxx.txt L2 L3 ..."). For the current end state y, the estimator
+// uses the shortest level ell(y) that has at least one valid completion x -> y. Since ell(y) depends only on y,
+// the estimator remains unbiased provided every y in the support has a valid completion at some listed level.
+struct RBNode { int op; std::vector<int> child; };
+struct RBLevel { int L; long nwords; std::vector<RBNode> trie; std::vector<unsigned> mark; };
+struct RBTerm { std::bitset<N> sigma; std::vector<RBLevel> lev; };
+std::vector<RBTerm> rb_terms[Nobservables];
+int rb_maxflip = 1;
+unsigned rb_stamp = 0;
+
+double CalcEnergyZ(const std::bitset<N>& zz){
+	std::complex<double> sum = 0;
+	for(int i=0;i<D0_size;i++) sum -= double(2*(int((D0_product[i] & (~zz)).count())%2)-1) * D0_coeff[i];
+	return sum.real();
+}
+
+std::complex<double> calc_dZ(int k, const std::bitset<N>& zz){
+	std::complex<double> sum = 0;
+	for(int i=0;i<D_size[k];i++) sum -= double(2*(int((D_product[k][i] & (~zz)).count())%2)-1) * D_coeff[k][i];
+	return sum;
+}
+
+void rb_words_rec(const std::bitset<N>& rem, int left, std::vector<int>& cur, std::vector<std::vector<int>>& words){
+	if(left == 0){ if(rem.none()) words.push_back(cur); return; }
+	if((int)rem.count() > rb_maxflip*left) return;               // cannot reach the target in the remaining steps
+	for(int k=0;k<Nop;k++){
+		cur.push_back(k); rb_words_rec(rem ^ P_matrix[k], left-1, cur, words); cur.pop_back();
+		if((long)words.size() > RB_MAX_WORDS) return;
+	}
+}
+
+int rb_build_level(RBLevel& lv, const std::bitset<N>& sigma, int L){
+	std::vector<std::vector<int>> words; std::vector<int> cur;
+	rb_words_rec(sigma, L, cur, words);
+	if((long)words.size() > RB_MAX_WORDS){ std::cout << "Error: more than RB_MAX_WORDS words of length " << L << std::endl; exit(1); }
+	lv.L = L; lv.nwords = words.size(); lv.trie.clear();
+	RBNode root; root.op = -1; lv.trie.push_back(root);
+	for(auto& w : words){
+		int node = 0;
+		for(int op : w){
+			int found = -1;
+			for(int c : lv.trie[node].child) if(lv.trie[c].op == op){ found = c; break; }
+			if(found < 0){ RBNode nd; nd.op = op; lv.trie.push_back(nd); found = lv.trie.size()-1; lv.trie[node].child.push_back(found); }
+			node = found;
+		}
+	}
+	lv.mark.assign(lv.trie.size(), 0);
+	return words.size();
+}
+
+void rb_init(){
+	int n,k,i,L,Lmin; std::bitset<N> sigma;
+	for(k=0;k<Nop;k++) rb_maxflip = max(rb_maxflip,(int)P_matrix[k].count());
+	std::vector<int> extra[Nobservables];
+	{ std::ifstream f("rb_levels.txt"); std::string line;
+	  while(std::getline(f,line)){ std::istringstream ss(line); std::string name; ss >> name;
+		for(n=0;n<Nobservables;n++) if(Mnames[n] == name || Mnames[n] == name + ".txt"){ while(ss >> L) extra[n].push_back(L); } } }
+	for(n=0;n<Nobservables;n++) for(k=0;k<MNop[n];k++){
+		RBTerm t; sigma = 0;
+		for(i=0;i<Nop;i++) if(MP[n][k].test(i)) sigma ^= P_matrix[i];
+		t.sigma = sigma;
+		Lmin = (sigma.count() + rb_maxflip - 1)/rb_maxflip; if(Lmin < 1) Lmin = 1;
+		for(L=Lmin; L<=(int)MP[n][k].count(); L++){ // the word chosen by prepare.cpp is an upper bound on the minimal length
+			RBLevel lv; if(rb_build_level(lv, sigma, L) > 0){ t.lev.push_back(lv); break; }
+		}
+		for(int Le : extra[n]) if(!t.lev.empty() && Le > t.lev.back().L){ RBLevel lv; if(rb_build_level(lv, sigma, Le) > 0) t.lev.push_back(lv); }
+		rb_terms[n].push_back(t);
+	}
+}
+
+// pass 1: mark trie nodes lying on a valid completion from x (bit operations only); returns 1 if any
+int rb_mark(RBLevel& lv, int node, const std::bitset<N>& zz, int depth){
+	int any = 0;
+	for(int c : lv.trie[node].child){
+		int op = lv.trie[c].op; std::bitset<N> z2 = zz ^ P_matrix[op];
+		if(calc_dZ(op, z2) == 0.0) continue;
+		if(depth+1 == lv.L || rb_mark(lv, c, z2, depth+1)){ lv.mark[c] = rb_stamp; any = 1; }
+	}
+	return any;
+}
+
+ExExFloat rb_den; std::complex<double> rb_Vpi;
+
+// pass 2: divided differences along the marked (valid) completions only
+void rb_dfs(const RBLevel& lv, int node, const std::bitset<N>& zz, std::complex<double> V, int depth){
+	for(int c : lv.trie[node].child){
+		if(lv.mark[c] != rb_stamp) continue;
+		int op = lv.trie[c].op;
+		std::bitset<N> z2 = zz ^ P_matrix[op];
+		std::complex<double> dk = calc_dZ(op, z2); // same convention as GetEnergies(): d_k is evaluated after applying P_k
+		d->AddElement(-beta*CalcEnergyZ(z2));
+		if(depth+1 == lv.L) rb_den += d->divdiffs[q]*beta_pow_factorial[q]*std::real(rb_Vpi*V*dk);
+		else rb_dfs(lv, c, z2, V*dk, depth+1);
+		d->RemoveElement();
+	}
+}
+
+double rb_term_value(int n, int k){ // contribution of off-diagonal term k of observable n for the current configuration
+	RBTerm& t = rb_terms[n][k]; int i, j, L, nl = t.lev.size();
+	if(nl == 0) return 0;
+	// cheap test first: does the window of any level close on sigma?
+	int anyev = 0; std::bitset<N> acc = 0; int done = 0;
+	int ev[16] = {0};
+	for(j=0;j<nl && j<16;j++){
+		L = t.lev[j].L; if(L > q) break;
+		for(i=q-1-done;i>=q-L;i--) acc ^= P_matrix[Sq[i]];
+		done = L; ev[j] = (acc == t.sigma); anyev |= ev[j];
+	}
+	if(!anyev) return 0;
+	std::bitset<N> x = lattice ^ t.sigma;
+	for(j=0;j<nl;j++){ // ell(y): shortest level with a valid completion
+		rb_stamp++; if(rb_stamp == 0) rb_stamp = 1;
+		if(rb_mark(t.lev[j], 0, x, 0)) break;
+	}
+	if(j == nl || !ev[j]) return 0;
+	RBLevel& lv = t.lev[j]; L = lv.L;
+	rb_Vpi = currD_partial[q-L];
+	ExExFloat fpi = d->divdiffs[q-L]*beta_pow_factorial[q-L];
+	for(i=0;i<L;i++) d->RemoveElement();
+	rb_den = zero;
+	rb_dfs(lv, 0, x, 1.0, 0);
+	for(i=q-L+1;i<=q;i++) d->AddElement(-beta*Energies[i]);  // restore the full walk
+	return std::real(rb_Vpi*calc_MD(n,k)) * (fpi/rb_den).get_double();
+}
+#endif
 
 #endif
 
@@ -730,12 +1003,15 @@ double measure_observable(int n){
 	if(valid_observable[n]){
 		if(n < Nobservables){
 #ifdef MEASURE_CUSTOM_OBSERVABLES
-			int i,k,len,cont;
+			int k, fired = 0;
 			std::complex<double> T = calc_MD0(n);
+#ifdef PUBLIC_ESTIMATOR
+			int i,len,cont;
 			for(k=0;k<MNop[n];k++){
 				P = MP[n][k]; len = P.count(); if(len>q) continue;
 				if(!NoRepetitionCheck(Sq+(q-len),len)) continue;
 				cont = 0; for(i=0;i<len;i++) if(!P.test(Sq[q-1-i])){ cont = 1; break;} if(cont) continue;
+				fired = 1;
 				T +=	(d->divdiffs[q-len]/d->divdiffs[q]).get_double() *
 				        (beta_pow_factorial[q-len]/beta_pow_factorial[q]).get_double()/factorial[len] *
 					(currD_partial[q-len]/currD) * calc_MD(n,k);
@@ -745,6 +1021,14 @@ double measure_observable(int n){
 #else
 			R = std::real(currD*T)/std::real(currD); // we importance-sample Re(W_C A_C)/Re(W_C)
 #endif
+#else
+			R = std::real(currD*T)/std::real(currD); // diagonal part
+			for(k=0;k<MNop[n];k++){
+				double x = rb_term_value(n,k);
+				if(x != 0){ fired = 1; R += x; }
+			}
+#endif
+			obs_fired[n] += fired;
 #endif
 		} else  switch(n-Nobservables){
 				case 0:	R = measure_H(); break;
@@ -769,9 +1053,135 @@ void measure(){
 	sgn = currWeight.sgn();
 #endif
 	meanq += q; if(maxq < q) maxq = q; in_bin_sum_sgn += sgn;
+	{ double mz = (2.0*lattice.count() - N)/N; in_bin_sum_q += q; in_bin_sum_m2 += mz*mz; }
 	if((measurement_step+1) % bin_length == 0){
 		in_bin_sum_sgn /= bin_length; bin_mean_sgn[measurement_step/bin_length] = in_bin_sum_sgn; in_bin_sum_sgn = 0;
+		bin_mean_q[measurement_step/bin_length] = in_bin_sum_q/bin_length; in_bin_sum_q = 0;
+		bin_mean_m2[measurement_step/bin_length] = in_bin_sum_m2/bin_length; in_bin_sum_m2 = 0;
 	}
+#ifdef DEFECT
+	{ // stage estimator X_g = 1[last step = g] W(prefix)/W(walk); mean of sgn*X_g over |W| is Z_{tau g}/Z_tau
+		// q = 0 occurs only for tau = id (the empty walk). It has no last step, so 1[last step = g] = 0 and X_g = 0 for
+		// every g (no hit). The configuration still belongs to the ensemble: it counts in sgn, q, A_g and the targets,
+		// whose normalization E_tau[.] runs over all configurations. (Without this guard Sq[-1] was read.)
+		int g = -1; double X = 0;
+		if(q > 0){
+			g = Sq[q-1];
+			ExExFloat Wpre = d->divdiffs[q-1]*beta_pow_factorial[q-1]*REALW(currD_partial[q-1]);
+			X = (Wpre/currWeight).get_double();
+		}
+		if(g >= 0) st_in_Xp[g] += sgn*X; st_in_sgn += sgn; st_in_q += q;
+#ifndef STAGE_ROT
+		if(g >= 0){ st_in_X[g] += sgn*X; st_in_X2[g] += X*X; st_in_hit[g] += 1; }
+		{ // A_g = 1[step g is open at the endpoint z_q = P_tau z_0]: <x^g| V_g |x> != 0, with D evaluated after applying P_g
+			std::bitset<N> lat0 = lattice; std::bitset<N> e = lattice ^ defect_tau;
+			for(int gg=0; gg<Nop; gg++){ lattice = e ^ P_matrix[gg]; if(std::abs(calc_d(gg)) > 1e-12) st_in_A[gg] += sgn; }
+			lattice = lat0;
+		}
+		for(i=0;i<(int)dtargets.size();i++) st_in_T[i] += sgn*dtargets[i].phase*(((~lattice) & dtargets[i].zm).count() % 2 ? -1.0 : 1.0);
+#else
+#ifndef ROT_MF
+#define ROT_MF 3.0
+#endif
+		if(q == 0){ // trivial rotation orbit (Q2 = 0): the orbit average is the single-configuration value; X_g = 0
+			std::bitset<N> lat0 = lattice; std::bitset<N> e = lattice ^ defect_tau;
+			for(int gg=0; gg<Nop; gg++){ lattice = e ^ P_matrix[gg]; if(std::abs(calc_d(gg)) > 1e-12) st_in_A[gg] += sgn; }
+			lattice = lat0;
+			for(i=0;i<(int)dtargets.size();i++) st_in_T[i] += sgn*dtargets[i].phase*(((~lattice) & dtargets[i].zm).count() % 2 ? -1.0 : 1.0);
+		} else
+		// Rotation average (Rao-Blackwellization over the cyclic group Z_{2q} of base-point moves of the open walk).
+		// States s_j, j = 0..2q-1, s_{j+1} = P_{Sq[j mod q]} s_j, s_{j+q} = P_tau s_j. Rotation k has base s_k and
+		// energies e_k..e_{k+q}. For any f: E[f] = E[ sum_k W_k f_k / sum_k |W_k| ] (orbit average), applied to
+		// f = sgn X_g (numerator sum_k [last op of rotation k = g, W_k != 0] W(prefix_k)), to A_g and to the targets.
+		{
+			int Q2 = 2*q, j, k; std::bitset<N> lat0 = lattice;
+			static std::vector<std::bitset<N>> st; static std::vector<double> en, ld; static std::vector<int> nz, ng;
+			static std::vector<char> opn;
+			st.resize(Q2); en.resize(Q2); ld.assign(Q2,0); nz.assign(Q2,0); ng.assign(Q2,0); opn.assign((size_t)Q2*Nop,0);
+			for(j=0;j<Q2;j++){
+				st[j] = lattice; en[j] = CalcEnergy();
+				for(int gg=0; gg<Nop; gg++){ lattice = st[j] ^ P_matrix[gg]; opn[(size_t)j*Nop+gg] = std::abs(calc_d(gg)) > 1e-12; }
+				lattice = st[j] ^ P_matrix[Sq[j%q]]; // dk for the step into s_{j+1} is stored at index (j+1) mod Q2
+				double dv = REALW(calc_d(Sq[j%q])); int jj = (j+1)%Q2;
+				if(std::abs(dv) < 1e-12) nz[jj] = 1; else { ld[jj] = log(std::abs(dv)); ng[jj] = dv < 0; }
+			}
+			lattice = lat0;
+			// window product of d over steps k+1..k+L (indices mod Q2): zero count, log|.| and sign
+			auto dprod = [&](int k, int L, double& lg, int& z, int& sg){ lg = 0; z = 0; sg = 0;
+				for(int t=1;t<=L;t++){ int jj = (k+t)%Q2; z += nz[jj]; lg += ld[jj]; sg ^= ng[jj]; } };
+			ExExFloat num[Nop], den = 0, wsum = 0, Asum[Nop], Tsum_[64];
+			for(int gg=0;gg<Nop;gg++){ num[gg] = 0; Asum[gg] = 0; }
+			int nt = dtargets.size(); for(i=0;i<nt && i<64;i++) Tsum_[i] = 0;
+			// Divided differences of g(E) = e^{-beta E} over each window, by the contour integral
+			//   g[E_0..E_n] = (1/2 pi i) oint e^{-beta z} / prod_i (z - E_i) dz
+			// on a circle |z - c| = rho enclosing all energies, with the M-point trapezoidal rule. The energies take few
+			// distinct values a_l, so a window is a multiplicity vector m_l and sliding it changes two multiplicities.
+			// Then W_k = g[e_k..e_{k+q}] * prod d, which equals the code's divdiffs[q]*beta_pow_factorial[q]*currD.
+			std::vector<double> lev; std::vector<int> li(Q2);
+			for(j=0;j<Q2;j++){ int f_ = -1; for(int l=0;l<(int)lev.size();l++) if(std::abs(lev[l]-en[j]) < 1e-9){ f_ = l; break; }
+				if(f_ < 0){ f_ = lev.size(); lev.push_back(en[j]); } li[j] = f_; }
+			int K = lev.size(); double emin = *std::min_element(lev.begin(),lev.end()), emax = *std::max_element(lev.begin(),lev.end());
+			double c0 = 0.5*(emin+emax), hh = 0.5*(emax-emin), rho = std::max(q/beta, 1.5*hh + 0.5);
+			int M = std::max(64, (int)ceil(ROT_MF*10*sqrt((double)q+1)));
+			if(hh > 0) M = std::max(M, (int)ceil(40.0/log(rho/hh)));
+			M = std::min(M, 4096);
+			static std::vector<std::complex<double>> Lg, Sj, zj;
+			Lg.resize((size_t)M*K); Sj.resize(M); zj.resize(M);
+			for(int m=0;m<M;m++){ std::complex<double> u = std::polar(rho, 2*M_PI*(m+0.5)/M); zj[m] = c0 + u;
+				for(int l=0;l<K;l++) Lg[(size_t)m*K+l] = std::log(zj[m]-lev[l]);
+				Sj[m] = -beta*zj[m] + std::log(u/(double)M); } // (1/M) sum F(z_m) (z_m - c)
+			for(j=0;j<q;j++){ int l = li[j]; for(int m=0;m<M;m++) Sj[m] -= Lg[(size_t)m*K+l]; } // window e_0 .. e_{q-1}
+			auto contour = [&](int lextra)->ExExFloat{ // value of the integral for the current window, plus level lextra if >= 0
+				double smax = -1e300; for(int m=0;m<M;m++){ double r = Sj[m].real() - (lextra>=0 ? Lg[(size_t)m*K+lextra].real() : 0); if(r > smax) smax = r; }
+				double acc = 0; for(int m=0;m<M;m++){ std::complex<double> t = Sj[m] - (lextra>=0 ? Lg[(size_t)m*K+lextra] : 0.0) - smax; acc += std::exp(t).real(); }
+				ExExFloat r; r.init_expmu(smax); return r*acc; };
+			double lgP, lgW; int zP, zW, sP, sW;
+			dprod(0, q-1, lgP, zP, sP); dprod(0, q, lgW, zW, sW);  // running sums, updated incrementally below
+			for(k=0;k<Q2;k++){
+				int lnew = li[(k+q)%Q2];
+				if(zW == 0){
+					ExExFloat DDp = contour(-1), DDw = contour(lnew);
+					ExExFloat eW; eW.init_expmu(lgW); ExExFloat Wk = DDw*eW; if(sW) Wk = Wk*(-1.0);
+					ExExFloat aWk = Wk; if(aWk.sgn() < 0) aWk = aWk*(-1.0);
+					if(k == 0){ double r0 = (Wk/currWeight).get_double(); if(std::abs(r0-1) > st_rot_maxerr) st_rot_maxerr = std::abs(r0-1); } // check against the full weight
+					den += aWk; wsum += Wk;
+					int glast = Sq[(k+q-1)%q];
+					if(zP == 0){ ExExFloat eP; eP.init_expmu(lgP); ExExFloat Pk = DDp*eP; if(sP) Pk = Pk*(-1.0); num[glast] += Pk; }
+					int ie = (k+q)%Q2;
+					for(int gg=0;gg<Nop;gg++) if(opn[(size_t)ie*Nop+gg]) Asum[gg] += Wk;
+					for(i=0;i<nt && i<64;i++){ double c = dtargets[i].phase*(((~st[k]) & dtargets[i].zm).count() % 2 ? -1.0 : 1.0); Tsum_[i] += Wk*c; }
+				}
+				if(k+1 < Q2){ // slide: remove e_k, add e_{k+q}
+					int lo = li[k]; for(int m=0;m<M;m++) Sj[m] += Lg[(size_t)m*K+lo] - Lg[(size_t)m*K+lnew];
+					int a = (k+1)%Q2, bP = (k+q)%Q2, bW = (k+q+1)%Q2;
+					zP += nz[bP] - nz[a]; lgP += ld[bP] - ld[a]; sP ^= ng[bP] ^ ng[a];
+					zW += nz[bW] - nz[a]; lgW += ld[bW] - ld[a]; sW ^= ng[bW] ^ ng[a];
+				}
+			}
+			for(int gg=0;gg<Nop;gg++){
+				double xg = (num[gg]/den).get_double();
+				st_in_X[gg] += xg; st_in_X2[gg] += xg*xg; if(xg != 0) st_in_hit[gg] += 1;
+				st_in_A[gg] += (Asum[gg]/den).get_double();
+			}
+			for(i=0;i<nt && i<64;i++) st_in_T[i] += (Tsum_[i]/den).get_double();
+		}
+#endif
+		if((measurement_step+1) % bin_length == 0){
+			std::vector<double> row; row.push_back(st_in_sgn/bin_length); row.push_back(st_in_q/bin_length);
+			for(i=0;i<Nop;i++) row.push_back(st_in_X[i]/bin_length);
+			for(i=0;i<Nop;i++) row.push_back(st_in_X2[i]/bin_length);
+			for(i=0;i<Nop;i++) row.push_back(st_in_hit[i]/bin_length);
+			for(i=0;i<Nop;i++) row.push_back(st_in_A[i]/bin_length);
+			for(i=0;i<(int)dtargets.size();i++) row.push_back(st_in_T[i]/bin_length);
+			for(i=0;i<Nop;i++) row.push_back(st_in_Xp[i]/bin_length);
+			row.push_back(st_rot_maxerr);
+			st_rows.push_back(row); st_in_sgn = st_in_q = 0;
+			for(i=0;i<Nop;i++) st_in_X[i] = st_in_X2[i] = st_in_hit[i] = st_in_A[i] = st_in_Xp[i] = 0;
+			for(i=0;i<(int)dtargets.size();i++) st_in_T[i] = 0;
+		}
+	}
+	return;
+#endif
 	for(i=0;i<N_all_observables;i++){
 		R = measure_observable(i); in_bin_sum[i] += R*sgn;
 		if((measurement_step+1) % bin_length == 0){

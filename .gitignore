@@ -1,0 +1,8 @@
+*.bin
+hamiltonian.hpp
+out*.txt
+bins*.txt
+stage_bins.txt
+stage_ckpt*.txt
+qmc_data*.dat
+final_config*.txt

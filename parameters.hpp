@@ -10,10 +10,16 @@
 // Below are the parameter values:
 //
 
+#ifndef Tsteps
 #define Tsteps 1000000               // number of Monte-Carlo initial equilibration updates
+#endif
+#ifndef steps
 #define steps  10000000              // number of Monte-Carlo updates
+#endif
+#ifndef stepsPerMeasurement
 #define stepsPerMeasurement 10       // number of Monte-Carlo updates per measurement
-#define beta   1.0                   // inverse temperature
+#endif
+#define beta   1.0                   // inverse temperature (set here; a -Dbeta=... flag clashes with <random>)
 
 //
 // Below is the list of standard observables:

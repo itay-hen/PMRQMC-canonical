@@ -12,6 +12,9 @@
 //
 
 #include"mainQMC.hpp"
+#ifndef CHECKPOINT_SECONDS
+#define CHECKPOINT_SECONDS 600   // periodic checkpoint (CPU seconds) when SAVE_UNFINISHED_CALCULATION is on
+#endif
 
 double get_cpu_time(){ return (double)clock() / CLOCKS_PER_SEC;}
 void signalHandler(int signum){	if(save_data_flag==0) save_data_flag = 1; }
@@ -36,22 +39,60 @@ int main(int argc, char* argv[]){
 	}
 	divdiff_init(); divdiff dd(q+4,500); divdiff ddfs(q+4,500); divdiff dd1(q+4,500); divdiff dd2(q+4,500); 
 	d=&dd; dfs=&ddfs; ds1=&dd1; ds2=&dd2;
+#ifdef DEFECT
+	divdiff ddrot(q+4,500); drot=&ddrot;
+#endif
 	init_rng();
 	if(check_QMC_data()){
-		load_QMC_data(); init_basic();
+		load_QMC_data();
+#ifdef DEFECT
+		defect_read(); // the defect must be known before init_basic() recomputes the weight (GetEnergies undoes P_tau)
+#endif
+		init_basic();
+#ifdef DEFECT
+		stage_load();
+#endif
 	} else{
 		init();	std::cout << "RNG seed = " << rng_seed << std::endl;
+#ifdef READ_INIT_CONFIG
+#ifndef INIT_REPEAT
+#define INIT_REPEAT 1
+#endif
+		if(read_config("init_config.txt", INIT_REPEAT)){ currWeight = GetWeight(); std::cout << "Initial configuration read from init_config.txt, q = " << q << ", repeated " << INIT_REPEAT << " times" << std::endl; }
+		else { std::cout << "Error: could not read init_config.txt" << std::endl; exit(1); }
+#endif
+#ifdef DEFECT
+		defect_read();
+		if(defect_insert()) std::cout << "Defect word inserted, q = " << q << std::endl; else { std::cout << "Error: could not insert the defect word" << std::endl; exit(1); }
+#endif
 	}
 	std::cout << "Parameters: beta = " << beta << ", Tsteps = " << Tsteps << ", steps = " << steps << std::endl;
+#if defined(MEASURE_CUSTOM_OBSERVABLES) && !defined(PUBLIC_ESTIMATOR)
+	rb_init(); std::cout << "Estimator: word-marginalized (window length = minimal word length)" << std::endl;
+	for(i=0;i<Nobservables;i++) for(j=0;j<(int)rb_terms[i].size();j++)
+		for(int l=0;l<(int)rb_terms[i][j].lev.size();l++) std::cout << "  " << Mnames[i] << " term " << j << ": L = " << rb_terms[i][j].lev[l].L << ", words = " << rb_terms[i][j].lev[l].nwords << std::endl;
+#else
+	std::cout << "Estimator: public PMRQMC v1.0 single-word estimator" << std::endl;
+#endif
 	if(TstepsFinished){
 		if(step>0 && step<stepsPerMeasurement && measurement_step<measurements){
 			for(;step<stepsPerMeasurement;step++) update(); measure(); measurement_step++;
 		}
 	} else{
-		for(;step<Tsteps;step++) update(); TstepsFinished = 1;
+		{ double lc = get_cpu_time();
+		  for(;step<Tsteps;step++){ update();
+#ifdef SAVE_UNFINISHED_CALCULATION
+			if(get_cpu_time() - lc > CHECKPOINT_SECONDS){ step++; save_QMC_data(0); step--; lc = get_cpu_time(); }
+#endif
+		  } }
+		TstepsFinished = 1; step = 0;
 	}
+	double last_ckpt = get_cpu_time();
 	for(;measurement_step<measurements;measurement_step++){
 		for(step=0;step<stepsPerMeasurement;step++) update(); measure();
+#ifdef SAVE_UNFINISHED_CALCULATION
+		if(get_cpu_time() - last_ckpt > CHECKPOINT_SECONDS){ measurement_step++; step = 0; save_QMC_data(0); measurement_step--; last_ckpt = get_cpu_time(); }
+#endif
 	}
 #ifdef SAVE_COMPLETED_CALCULATION
 	save_QMC_data(0);
@@ -77,6 +118,23 @@ int main(int argc, char* argv[]){
 		stdev_O[k] = fabs(Rsum[k]/sgn_mean)*sqrt(over_bins_sum[k]/Rsum[k]/Rsum[k] + sgn_variance/sgn_mean/sgn_mean - 2*over_bins_sum_cov[k]/Rsum[k]/sgn_mean);
 		std::cout << "mean(O) = " << mean_O[k] << std::endl;
 		std::cout << "std.dev.(O) = " << stdev_O[k] << std::endl;
+#ifdef MEASURE_CUSTOM_OBSERVABLES
+		if(k < Nobservables) std::cout << "fired = " << obs_fired[k] << std::endl;
+#endif
+	}
+#ifdef DEFECT
+	{ std::ofstream fs("stage_bins.txt"); fs << std::setprecision(17) << "sgn q";
+	  for(k=0;k<Nop;k++) fs << " X" << k; for(k=0;k<Nop;k++) fs << " X2_" << k; for(k=0;k<Nop;k++) fs << " hit" << k; for(k=0;k<Nop;k++) fs << " A" << k;
+	  for(k=0;k<(int)dtargets.size();k++) fs << " " << dtargets[k].name; for(k=0;k<Nop;k++) fs << " Xp" << k; fs << " rotchk" << std::endl;
+	  for(auto& r : st_rows){ for(k=0;k<(int)r.size();k++) fs << (k ? " " : "") << r[k]; fs << std::endl; }
+	}
+#endif
+	{ // per-bin means of the sign and of every observable, for jackknife analysis of derived quantities
+		char fname[100]; if(mpi_size>0) sprintf(fname,"bins_%d.txt",mpi_rank); else sprintf(fname,"bins.txt");
+		std::ofstream fb(fname); fb << std::setprecision(17) << "sgn q m2";
+		for(k=0;k<N_all_observables;k++) if(valid_observable[k]) fb << " " << name_of_observable(k);
+		fb << std::endl;
+		for(i=0;i<Nbins;i++){ fb << bin_mean_sgn[i] << " " << bin_mean_q[i] << " " << bin_mean_m2[i]; for(k=0;k<N_all_observables;k++) if(valid_observable[k]) fb << " " << bin_mean[k][i]; fb << std::endl; }
 	}
 	double mean_derived_O[N_derived_observables], stdev_derived_O[N_derived_observables], jackknife_O[N_derived_observables], jackknife_sum[N_derived_observables], sgn_meanJ, sgn_varianceJ;
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
@@ -103,6 +161,7 @@ int main(int argc, char* argv[]){
 		std::cout << "mean(O) = " << mean_derived_O[o] << std::endl;
 		std::cout << "std.dev.(O) = " << stdev_derived_O[o] << std::endl;
 	}
+	write_config(mpi_size>0 ? ("final_config_" + std::to_string(mpi_rank) + ".txt").c_str() : "final_config.txt");
 	divdiff_clear_up();
 	std::cout << "wall-clock cpu time = " << get_cpu_time()-start_time << " seconds" << std::endl;
 	return 0;
