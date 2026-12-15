@@ -20,7 +20,10 @@ All changes are in `mainQMC.hpp` and `PMRQMC.cpp`; `parameters.hpp` only gained 
    the diagonal factors at some basis states, and it divides by the number of orderings even when only some are
    allowed; for X1 X3 on a 4-site Heisenberg ring it returns exactly half the true value. The new estimator sums over
    all words of the minimal length that connect the window's endpoints, stored once in a trie at start-up, and is
-   unbiased whenever every basis state in the support has a valid completion. Optional longer window lengths per
+   unbiased when each contributing prefix has a completion with nonzero real sampling weight at the chosen level.
+   The conditional denominator sums the absolute values of the real completed weights. The estimator
+   compensates for the outer sign multiplication, so opposite-signed completions cannot cancel the denominator.
+   For complex amplitudes, a nonzero hop product alone does not certify real-weight support. Optional longer window lengths per
    observable can be listed in `rb_levels.txt` (lines `Oxxx.txt L2 L3 ...`); the estimator then uses, for each end
    state, the shortest listed length that has a completion. Compile with `-DPUBLIC_ESTIMATOR` to get the original
    estimator back. The number of measurements at which each observable's window matched ("fired") is printed.

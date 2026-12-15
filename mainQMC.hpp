@@ -812,11 +812,10 @@ std::complex<double> calc_MD(int n, int k){ // calculate d_k = <z | MD_k | z> fo
 // uses the shortest level ell(y) that has at least one valid completion x -> y. Since ell(y) depends only on y,
 // the estimator remains unbiased provided every y in the support has a valid completion at some listed level.
 struct RBNode { int op; std::vector<int> child; };
-struct RBLevel { int L; long nwords; std::vector<RBNode> trie; std::vector<unsigned> mark; };
+struct RBLevel { int L; long nwords; std::vector<RBNode> trie; std::vector<std::complex<double>> valid_amp; };
 struct RBTerm { std::bitset<N> sigma; std::vector<RBLevel> lev; };
 std::vector<RBTerm> rb_terms[Nobservables];
 int rb_maxflip = 1;
-unsigned rb_stamp = 0;
 
 double CalcEnergyZ(const std::bitset<N>& zz){
 	std::complex<double> sum = 0;
@@ -854,7 +853,7 @@ int rb_build_level(RBLevel& lv, const std::bitset<N>& sigma, int L){
 			node = found;
 		}
 	}
-	lv.mark.assign(lv.trie.size(), 0);
+	lv.valid_amp.resize(lv.trie.size());
 	return words.size();
 }
 
@@ -878,13 +877,17 @@ void rb_init(){
 	}
 }
 
-// pass 1: mark trie nodes lying on a valid completion from x (bit operations only); returns 1 if any
+// pass 1: cache amplitudes on valid completions from x; returns 1 if any
 int rb_mark(RBLevel& lv, int node, const std::bitset<N>& zz, int depth){
 	int any = 0;
 	for(int c : lv.trie[node].child){
 		int op = lv.trie[c].op; std::bitset<N> z2 = zz ^ P_matrix[op];
-		if(calc_dZ(op, z2) == 0.0) continue;
-		if(depth+1 == lv.L || rb_mark(lv, c, z2, depth+1)){ lv.mark[c] = rb_stamp; any = 1; }
+		// Every child of a visited node is overwritten, so a rejected
+		// prefix hides its entire subtree without clearing the trie.
+		lv.valid_amp[c] = 0.0;
+		auto amp = calc_dZ(op, z2);
+		if(amp == 0.0) continue;
+		if(depth+1 == lv.L || rb_mark(lv, c, z2, depth+1)){ lv.valid_amp[c] = amp; any = 1; }
 	}
 	return any;
 }
@@ -894,12 +897,14 @@ ExExFloat rb_den; std::complex<double> rb_Vpi;
 // pass 2: divided differences along the marked (valid) completions only
 void rb_dfs(const RBLevel& lv, int node, const std::bitset<N>& zz, std::complex<double> V, int depth){
 	for(int c : lv.trie[node].child){
-		if(lv.mark[c] != rb_stamp) continue;
+		if(lv.valid_amp[c] == 0.0) continue;
 		int op = lv.trie[c].op;
 		std::bitset<N> z2 = zz ^ P_matrix[op];
-		std::complex<double> dk = calc_dZ(op, z2); // same convention as GetEnergies(): d_k is evaluated after applying P_k
+		std::complex<double> dk = lv.valid_amp[c]; // same convention as GetEnergies(): d_k is evaluated after applying P_k
 		d->AddElement(-beta*CalcEnergyZ(z2));
-		if(depth+1 == lv.L) rb_den += d->divdiffs[q]*beta_pow_factorial[q]*std::real(rb_Vpi*V*dk);
+		// Conditional sampling mass is the sum of absolute real weights.
+		// A signed sum can vanish even when every completion is allowed.
+		if(depth+1 == lv.L) rb_den += (d->divdiffs[q]*beta_pow_factorial[q]*std::real(rb_Vpi*V*dk)).abs();
 		else rb_dfs(lv, c, z2, V*dk, depth+1);
 		d->RemoveElement();
 	}
@@ -910,8 +915,9 @@ double rb_term_value(int n, int k){ // contribution of off-diagonal term k of ob
 	if(nl == 0) return 0;
 	// cheap test first: does the window of any level close on sigma?
 	int anyev = 0; std::bitset<N> acc = 0; int done = 0;
-	int ev[16] = {0};
-	for(j=0;j<nl && j<16;j++){
+	static thread_local std::vector<unsigned char> ev;
+	ev.assign(nl, 0);
+	for(j=0;j<nl;j++){
 		L = t.lev[j].L; if(L > q) break;
 		for(i=q-1-done;i>=q-L;i--) acc ^= P_matrix[Sq[i]];
 		done = L; ev[j] = (acc == t.sigma); anyev |= ev[j];
@@ -919,7 +925,7 @@ double rb_term_value(int n, int k){ // contribution of off-diagonal term k of ob
 	if(!anyev) return 0;
 	std::bitset<N> x = lattice ^ t.sigma;
 	for(j=0;j<nl;j++){ // ell(y): shortest level with a valid completion
-		rb_stamp++; if(rb_stamp == 0) rb_stamp = 1;
+		if(t.lev[j].L > q) return 0;
 		if(rb_mark(t.lev[j], 0, x, 0)) break;
 	}
 	if(j == nl || !ev[j]) return 0;
@@ -930,7 +936,10 @@ double rb_term_value(int n, int k){ // contribution of off-diagonal term k of ob
 	rb_den = zero;
 	rb_dfs(lv, 0, x, 1.0, 0);
 	for(i=q-L+1;i<=q;i++) d->AddElement(-beta*Energies[i]);  // restore the full walk
-	return std::real(rb_Vpi*calc_MD(n,k)) * (fpi/rb_den).get_double();
+	// measure() multiplies by the sampled sign. Cancel it here so each
+	// completion contributes in proportion to its positive sampling mass.
+	if(rb_den.sgn() == 0) { std::cerr << "No real sampling mass for a matched window" << std::endl; exit(1); }
+	return currWeight.sgn() * std::real(rb_Vpi*calc_MD(n,k)) * (fpi/rb_den).get_double();
 }
 #endif
 
