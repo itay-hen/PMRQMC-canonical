@@ -15,6 +15,7 @@ DRIVER = r"""
 #include <iomanip>
 #include <iostream>
 #include <limits>
+static int restored;
 #include "divdiff.hpp"
 
 std::ofstream out;
@@ -108,6 +109,41 @@ int main(int argc, char** argv) {
         d.Rebuild(x.data(),n,-1.0);
         record(d);
     }
+    // Change only a suffix while retaining the same exact mean and spread.
+    // The next remove/append reads hidden recurrence rows restored by the hit.
+    for (int boundary : {16, 32, 64, 128}) {
+        divdiff probe_dd(224, 80);
+        std::vector<double> path(160);
+        for (int j=0; j<160; ++j) path[j] = (j%7)*3.25 - 5;
+        path[150] = 70.;
+        probe_dd.Rebuild(path.data(),160,1.);
+        record(probe_dd);
+        std::swap(path[boundary],path[boundary+1]);
+        restored = 0;
+        probe_dd.Rebuild(path.data(),160,1.);
+#if !defined(PMR_REFERENCE_DD) && !defined(PMR_NO_DD_PREFIX)
+        if (restored != boundary) return 3;
+#endif
+        record(probe_dd);
+        probe_dd.RemoveElement();
+        probe_dd.AddElement(-20.);
+        record(probe_dd);
+        // Equal prefixes with different whole-list centers and scales.
+        for (double tail : {71., 201., -0., 0.}) {
+            path.back() = tail;
+            probe_dd.Rebuild(path.data(),160,1.);
+            record(probe_dd);
+        }
+        path[0] = -0.;
+        probe_dd.Rebuild(path.data(),160,1.);
+        record(probe_dd);
+        path[0] = 0.;
+        restored = 0;
+        probe_dd.Rebuild(path.data(),160,1.);
+        if (restored) return 4;
+        record(probe_dd);
+    }
+
     // Equidistant nodes have a closed form, including the confluent limit.
     for (double spacing : {0.0, 1./1024, 1., -1.}) {
         std::vector<double> grid(513);
@@ -130,12 +166,17 @@ def check(args, wd):
     # Access fields only in the temporary test builds. Never compare padding.
     header = (ROOT / "divdiff.hpp").read_text()
     header = header.replace("private:", "public:").replace("protected:", "public:")
+    # Observe actual restore lengths without instrumenting production builds.
+    hook = "void restore_fresh(const Snapshot& hit) {"
+    assert header.count(hook) == 1
+    header = header.replace(hook, hook + " restored = int(hit.nodes.size());")
     (wd / "divdiff.hpp").write_text(header)
     (wd / "check.cpp").write_text(DRIVER)
     flags = ["-std=c++17", "-O3"]
     if args.sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    for variant, options in (("reference", ["-DPMR_REFERENCE_DD"]), ("fast", [])):
+    for variant, options in (("reference", ["-DPMR_REFERENCE_DD"]), ("single", ["-DPMR_NO_DD_PREFIX"]),
+                             ("fast", [])):
         sp.run([args.cxx, *flags, *options, "check.cpp", "-o", "check"], cwd=wd, check=True)
         result = sp.check_output(["./check", variant], cwd=wd, text=True)
         with localcontext() as ctx:
@@ -150,7 +191,7 @@ def check(args, wd):
                 print(variant, "q=512 spacing", delta, "relative error", float(error))
                 if error > Decimal("1e-10"):
                     raise RuntimeError("equidistant node check failed")
-    if not filecmp.cmp(wd / "reference", wd / "fast", shallow=False):
+    if not all(filecmp.cmp(wd / "reference", wd / v, shallow=False) for v in ("single", "fast")):
         raise RuntimeError("divided-difference comparison failed")
     print("PASS", (wd / "fast").stat().st_size, "bytes of matching arithmetic and recurrence state")
 

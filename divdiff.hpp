@@ -251,6 +251,10 @@ struct Snapshot {
     std::vector<double> nodes;
     std::vector<ExExFloat> aux, values, rows;
 } saved;
+#if !defined(PMR_NO_DD_PREFIX)
+// Extra active payload is bounded to four 1 MiB checkpoints per evaluator.
+Snapshot prefixes[4];
+#endif
 
 double *z2;
 ExExFloat *h, *ddd;
@@ -318,6 +322,9 @@ divdiff& operator=(const divdiff& other){ // copy assignment operator
 
 void AllocateMem(){
 	saved.nodes.clear();
+#if !defined(PMR_NO_DD_PREFIX)
+    for (auto& slot : prefixes) slot.nodes.clear();
+#endif
 	z = new double[maxlen]; h = new ExExFloat[maxlen+extralen+1];
 	divdiffs = new ExExFloat[maxlen+extralen+1]; ddd = new ExExFloat[maxlen*smax];
 	CurrentLength = 0; s = 1;
@@ -374,58 +381,88 @@ int s_changed(){
 	return fabs(z[CurrentLength-1]-mu)/3.5 > s;
 }
 
+protected:
+void restore_fresh(const Snapshot& hit) {
+    const int len = int(hit.nodes.size());
+    CurrentLength = len;
+    s = hit.levels;
+    mu = hit.center;
+    expmu = hit.factor;
+    std::copy(hit.nodes.begin(), hit.nodes.end(), z);
+    std::copy(hit.aux.begin(), hit.aux.end(), h);
+    std::copy(hit.values.begin(), hit.values.end(), divdiffs);
+    for (int k = 0; k < s-1; ++k)
+        std::copy_n(hit.rows.data()+k*len, len, ddd+k*maxlen);
+}
+
+public:
 // Reproduce a reset followed by AddElement(scale * inputs[i]) in order.
-// No inverse operations, sorting or approximate comparisons are allowed.
 void Rebuild(const double *inputs, int count, double scale) {
     CurrentLength = 0;
 #if !defined(PMR_REFERENCE_DD) && !defined(PMR_NO_DD_CACHE) && !defined(__FAST_MATH__)
     const bool cacheable = std::fegetround() == FE_TONEAREST;
     const int capacity = maxlen;
-    const int len = int(saved.nodes.size());
-    if (cacheable && len && len <= count && saved.capacity == maxlen && saved.levels <= smax) {
-        int i = 0;
-        for (; i < len; ++i) {
+    auto remember = [&](Snapshot& slot, int length, size_t budget) {
+        const size_t aux_size = size_t(maxlen) + extralen + 1;
+        if (!cacheable || capacity != maxlen || length < 16 || s < 1 || s > smax ||
+            aux_size > budget/sizeof(ExExFloat) ||
+            size_t(length) > budget/sizeof(ExExFloat)/size_t(s)) return;
+        const size_t row_size = size_t(s-1) * length;
+        if ((aux_size + length + row_size)*sizeof(ExExFloat) +
+                size_t(length)*sizeof(double) > budget) return;
+        // Publish the key last, so an allocation failure leaves a miss.
+        slot.nodes.clear();
+        slot.capacity = maxlen;
+        slot.levels = s;
+        slot.center = mu;
+        slot.factor = expmu;
+        slot.aux.assign(h, h+aux_size);
+        slot.values.assign(divdiffs, divdiffs+length);
+        slot.rows.resize(row_size);
+        for (int k = 0; k < s-1; ++k)
+            std::copy_n(ddd+k*maxlen, length, slot.rows.data()+k*length);
+        slot.nodes.assign(z, z+length);
+    };
+    // Compare rounded input bits before touching any live recurrence state.
+    auto matches = [&](const Snapshot& slot) {
+        const int len = int(slot.nodes.size());
+        if (!cacheable || !len || len > count || slot.capacity != maxlen ||
+            slot.levels > smax) return false;
+        for (int i = 0; i < len; ++i) {
             const double node = scale * inputs[i];
-            if (memcmp(&node, &saved.nodes[i], sizeof node) != 0) break;
+            if (memcmp(&node, &slot.nodes[i], sizeof node) != 0) return false;
         }
-        if (i == len) {
-            CurrentLength = len;
-            s = saved.levels;
-            mu = saved.center;
-            expmu = saved.factor;
-            std::copy(saved.nodes.begin(), saved.nodes.end(), z);
-            std::copy(saved.aux.begin(), saved.aux.end(), h);
-            std::copy(saved.values.begin(), saved.values.end(), divdiffs);
-            for (int k = 0; k < s-1; ++k)
-                std::copy_n(saved.rows.data()+k*len, len, ddd+k*maxlen);
-            if (count == len) return;
+        return true;
+    };
+    const Snapshot* best = matches(saved) ? &saved : nullptr;
+#if !defined(PMR_NO_DD_PREFIX)
+    // Inspect only checkpoints longer than an already verified match.
+    if (!best || int(best->nodes.size()) < count) {
+        for (int k = 3; k >= 0; --k) {
+            if (best && (16 << k) <= int(best->nodes.size())) break;
+            if (matches(prefixes[k])) { best = &prefixes[k]; break; }
         }
     }
 #endif
+    if (best) {
+        restore_fresh(*best);
+        if (CurrentLength == count) return;
+    }
+#if !defined(PMR_NO_DD_PREFIX)
+    // Checkpoint only after an outer append has completely returned.
+    // A slice of the final rows would carry the wrong scale history.
+    for (int k = 0; k < 4; ++k) {
+        const int boundary = 16 << k;
+        if (boundary >= count) break;
+        if (boundary <= CurrentLength) continue;
+        while (CurrentLength < boundary) AddElement(scale * inputs[CurrentLength]);
+        remember(prefixes[k], boundary, 1u << 20);
+    }
+#endif
+#endif
     while (CurrentLength < count) AddElement(scale * inputs[CurrentLength]);
 #if !defined(PMR_REFERENCE_DD) && !defined(PMR_NO_DD_CACHE) && !defined(__FAST_MATH__)
-    // Cache at most 16 MiB of active data. A resize during the build can
-    // affect the recurrence, so require unchanged capacity from entry.
-    const size_t aux_size = size_t(maxlen) + extralen + 1;
-    constexpr size_t budget = 16u*1024*1024;
-    if (!cacheable || capacity != maxlen || count < 16 || s < 1 || s > smax ||
-        aux_size > budget/sizeof(ExExFloat) ||
-        size_t(count) > budget/sizeof(ExExFloat)/size_t(s)) return;
-    const size_t row_size = size_t(s-1) * count;
-    if ((aux_size + count + row_size)*sizeof(ExExFloat) +
-            size_t(count)*sizeof(double) > budget) return;
-    // Publish the key last, so an allocation failure leaves a miss.
-    saved.nodes.clear();
-    saved.capacity = maxlen;
-    saved.levels = s;
-    saved.center = mu;
-    saved.factor = expmu;
-    saved.aux.assign(h, h+aux_size);
-    saved.values.assign(divdiffs, divdiffs+count);
-    saved.rows.resize(row_size);
-    for (int k = 0; k < s-1; ++k)
-        std::copy_n(ddd+k*maxlen, count, saved.rows.data()+k*count);
-    saved.nodes.assign(z, z+count);
+    remember(saved, count, 16u << 20);
 #endif
 }
 

@@ -24,6 +24,32 @@
 #include<sstream>
 #include<string>
 #include"divdiff.hpp"
+// Transpose sparse cycle membership using only the public bitset API.
+// An OR over a tile tells us which operators occur anywhere in it.
+// Keep the original bit positions, even for duplicate or empty cycles.
+template<std::size_t Width, std::size_t Height>
+inline void pmr_index_cycles(const std::bitset<Width>* source,
+                             std::bitset<Height>* dest) {
+#ifndef PMR_DENSE_CYCLE_INDEX
+    if (Width >= 256 && Height >= 32) {
+        for (std::size_t first = 0; first < Height; first += 64) {
+            const auto end = first + std::min<std::size_t>(64, Height - first);
+            std::bitset<Width> active;
+            for (auto j = first; j < end; ++j) active |= source[j];
+            for (std::size_t i = 0; i < Width; ++i) {
+                if (!active[i]) continue;
+                for (auto j = first; j < end; ++j)
+                    if (source[j][i]) dest[i].set(j);
+            }
+        }
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < Width; ++i)
+        for (std::size_t j = 0; j < Height; ++j)
+            if (source[j].test(i)) dest[i].set(j);
+}
+
 #include"hamiltonian.hpp" // use a header file, which defines the Hamiltonian and the custom observables
 #include"parameters.hpp"  // parameters of the simulation such as the number of Monte-Carlo updates
 
@@ -583,7 +609,7 @@ void init(){
 #else
 	for(i=0;i<Ncycles;i++) cycles_used[i] = 0;
 #endif
-	for(i=0;i<Nop;i++) for(j=0;j<Ncycles;j++) if(cycles[j].test(i)) P_in_cycles[i].set(j);
+	pmr_index_cycles(cycles, P_in_cycles);
 	for(i=0;i<N_all_observables;i++) in_bin_sum[i] = 0; in_bin_sum_sgn = 0;
 	for(i=0;i<N_all_observables;i++) valid_observable[i] = 0;
 #ifdef MEASURE_CUSTOM_OBSERVABLES
