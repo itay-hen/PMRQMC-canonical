@@ -6,6 +6,13 @@
 // http://creativecommons.org/licenses/by/4.0/
 //
 
+#include<vector>
+#include<algorithm>
+#include<cstdint>
+#include<limits>
+#include<cfenv>
+#include<cfloat>
+#include<cstring>
 #include<random>
 #include<stdio.h>
 #include<string.h>
@@ -22,7 +29,72 @@ class ExExFloat{
 private:
 	double mantissa;
 	int exponent;
+
+    // The scalar path also covers non-binary64 and mixed-endian machines.
+    static std::uint64_t bits(double x) {
+        std::uint64_t u = 0;
+        if (sizeof(u) == sizeof(x)) memcpy(&u, &x, sizeof u);
+        return u;
+    }
+    static double number(std::uint64_t u) {
+        double x = 0;
+        if (sizeof(u) == sizeof(x)) memcpy(&x, &u, sizeof x);
+        return x;
+    }
+    static bool binary64() {
+        return std::numeric_limits<double>::is_iec559 &&
+               std::numeric_limits<double>::digits == 53 &&
+               bits(1.0) == 0x3ff0000000000000ULL;
+    }
+
 public:
+    // Requires ordinary binary64 round-to-nearest arithmetic, as in the
+    // reference builds. Do not enable reassociation or fast-math.
+    // Same operation order as the scalar recurrence. Products are rounded
+    // before alignment. Change units by an exact power of two so that the
+    // successive additions can share one exponent, including cancellations.
+    static ExExFloat dot(ExExFloat *a, ExExFloat *b, int n) {
+        ExExFloat result = a[0] * b[n];
+        int j = 1;
+#if !defined(PMR_REFERENCE_DD) && !defined(PMR_SCALAR_DOT) && !defined(__FAST_MATH__) && FLT_EVAL_METHOD == 0
+        if (n >= 8 && binary64() && std::fegetround() == FE_TONEAREST) {
+            while (j <= n) {
+                // Later terms usually grow. Leave more range above the start.
+                const long long scale = (long long)result.exponent + 450;
+                double sum = result.mantissa * number((1023ULL-450) << 52); // 2^-450
+                const int first = j;
+                for (; j <= n; ++j) {
+                    const auto &x = a[j];
+                    const auto &y = b[n-j];
+                    const long long shift = (long long)x.exponent + y.exponent - scale;
+                    const auto u = bits(x.mantissa * y.mantissa);
+                    const unsigned field = unsigned(u >> 52) & 2047u;
+                    // Nonzero normalized products lie in [1/4,1]. With
+                    // these bounds every summand is an integer multiple
+                    // of 2^-954 and even INT_MAX terms cannot overflow.
+                    if (field < 1021 || field > 1023 || shift < -900 || shift > 900)
+                        break;
+                    sum += number(u + (std::uint64_t(shift) << 52));
+                }
+                if (j != first) {
+                    if (sum == 0.0) { j = first; break; } // preserve the zero exponent
+                    int e;
+                    const double fraction = frexp(sum, &e);
+                    if (scale + e < std::numeric_limits<int>::min() ||
+                        scale + e > std::numeric_limits<int>::max()) { j = first; break; }
+                    result.mantissa = fraction;
+                    result.exponent = int(scale + e);
+                }
+                if (j <= n) {
+                    result += a[j] * b[n-j];
+                    ++j;
+                }
+            }
+        }
+#endif
+        for (; j <= n; ++j) result += a[j] * b[n-j];
+        return result;
+    }
 	ExExFloat() : mantissa(0.5), exponent(1) {}
 	ExExFloat(double obj) : mantissa(obj), exponent(0) { normalize(); }
 	ExExFloat(ExExFloat const &obj) : mantissa(obj.mantissa), exponent(obj.exponent) {}
@@ -169,6 +241,17 @@ class divdiff{
 
 protected:
 
+// A snapshot is valid only for a fresh, ordered build with the same
+// allocation length. Incremental removals may leave different rounding
+// even at identical nodes. Never take a snapshot after such edits.
+struct Snapshot {
+    int capacity = 0, levels = 0;
+    double center = 0;
+    ExExFloat factor;
+    std::vector<double> nodes;
+    std::vector<ExExFloat> aux, values, rows;
+} saved;
+
 double *z2;
 ExExFloat *h, *ddd;
 int s, maxlen = 10001, smax = 500; 
@@ -234,6 +317,7 @@ divdiff& operator=(const divdiff& other){ // copy assignment operator
 }
 
 void AllocateMem(){
+	saved.nodes.clear();
 	z = new double[maxlen]; h = new ExExFloat[maxlen+extralen+1];
 	divdiffs = new ExExFloat[maxlen+extralen+1]; ddd = new ExExFloat[maxlen*smax];
 	CurrentLength = 0; s = 1;
@@ -290,8 +374,63 @@ int s_changed(){
 	return fabs(z[CurrentLength-1]-mu)/3.5 > s;
 }
 
+// Reproduce a reset followed by AddElement(scale * inputs[i]) in order.
+// No inverse operations, sorting or approximate comparisons are allowed.
+void Rebuild(const double *inputs, int count, double scale) {
+    CurrentLength = 0;
+#if !defined(PMR_REFERENCE_DD) && !defined(PMR_NO_DD_CACHE) && !defined(__FAST_MATH__)
+    const bool cacheable = std::fegetround() == FE_TONEAREST;
+    const int capacity = maxlen;
+    const int len = int(saved.nodes.size());
+    if (cacheable && len && len <= count && saved.capacity == maxlen && saved.levels <= smax) {
+        int i = 0;
+        for (; i < len; ++i) {
+            const double node = scale * inputs[i];
+            if (memcmp(&node, &saved.nodes[i], sizeof node) != 0) break;
+        }
+        if (i == len) {
+            CurrentLength = len;
+            s = saved.levels;
+            mu = saved.center;
+            expmu = saved.factor;
+            std::copy(saved.nodes.begin(), saved.nodes.end(), z);
+            std::copy(saved.aux.begin(), saved.aux.end(), h);
+            std::copy(saved.values.begin(), saved.values.end(), divdiffs);
+            for (int k = 0; k < s-1; ++k)
+                std::copy_n(saved.rows.data()+k*len, len, ddd+k*maxlen);
+            if (count == len) return;
+        }
+    }
+#endif
+    while (CurrentLength < count) AddElement(scale * inputs[CurrentLength]);
+#if !defined(PMR_REFERENCE_DD) && !defined(PMR_NO_DD_CACHE) && !defined(__FAST_MATH__)
+    // Cache at most 16 MiB of active data. A resize during the build can
+    // affect the recurrence, so require unchanged capacity from entry.
+    const size_t aux_size = size_t(maxlen) + extralen + 1;
+    constexpr size_t budget = 16u*1024*1024;
+    if (!cacheable || capacity != maxlen || count < 16 || s < 1 || s > smax ||
+        aux_size > budget/sizeof(ExExFloat) ||
+        size_t(count) > budget/sizeof(ExExFloat)/size_t(s)) return;
+    const size_t row_size = size_t(s-1) * count;
+    if ((aux_size + count + row_size)*sizeof(ExExFloat) +
+            size_t(count)*sizeof(double) > budget) return;
+    // Publish the key last, so an allocation failure leaves a miss.
+    saved.nodes.clear();
+    saved.capacity = maxlen;
+    saved.levels = s;
+    saved.center = mu;
+    saved.factor = expmu;
+    saved.aux.assign(h, h+aux_size);
+    saved.values.assign(divdiffs, divdiffs+count);
+    saved.rows.resize(row_size);
+    for (int k = 0; k < s-1; ++k)
+        std::copy_n(ddd+k*maxlen, count, saved.rows.data()+k*count);
+    saved.nodes.assign(z, z+count);
+#endif
+}
+
 void AddElement(double znew, int force_s = 0, double force_mu = 0){
-	int j,k,n,N; ExExFloat curr; n = CurrentLength; N = maxlen+extralen; z[n] = znew; CurrentLength++;
+	int k,n,N; ExExFloat curr; n = CurrentLength; N = maxlen+extralen; z[n] = znew; CurrentLength++;
 	if(CurrentLength==1){
 		s = (force_s == 0) ? 1 : force_s;
 		mu = (force_mu == 0) ? z[0] : force_mu;
@@ -306,7 +445,7 @@ void AddElement(double znew, int force_s = 0, double force_mu = 0){
 		for(k=n;k>=1;k--) h[k-1] = (h[k-1]*n + h[k]*(z[n]-z[n-k]))/(n-k+1);
 		for(k=0;k<s-1;k++){
 			ddd[k*maxlen+n] = curr;
-			curr = ddd[k*maxlen]*h[n]; for(j=1;j<=n;j++) curr += ddd[k*maxlen+j]*h[n-j];
+			curr = ExExFloat::dot(ddd + k*maxlen, h, n);
 		}
 		divdiffs[n] = curr;
 	}

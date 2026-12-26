@@ -312,10 +312,152 @@ void ApplyOperator(int k){
 	lattice ^= P_matrix[k];
 }
 
+#if !defined(PMR_LEGACY_WALK) && !defined(__FAST_MATH__)
+// Incremental evaluation of a PMR walk. Define PMR_FULL_REPLAY to bypass segment reuse.
+// Like the original evaluator, assumes a fixed Hamiltonian for the run.
+namespace pmr_walk {
+using State = std::bitset<N>;
+
+class Diagonal {
+    State previous;
+    bool valid = false;
+    std::vector<std::vector<int>> incident;
+    std::vector<double> terms, sums;
+
+public:
+    Diagonal() {
+#ifdef PMR_NO_DIAGONAL
+        return;
+#endif
+        // Bound storage for dense Pauli strings. Fall back to CalcEnergy there.
+        size_t entries = 0;
+        for (int i = 0; i < D0_size; ++i) {
+            entries += D0_product[i].count();
+            if (entries > 8u * 1024 * 1024) return;
+        }
+        incident.resize(N);
+        terms.resize(D0_size);
+        sums.resize(D0_size + 1);
+        for (int i = 0; i < D0_size; ++i)
+            for (int b = 0; b < N; ++b)
+                if (D0_product[i][b]) incident[b].push_back(i);
+    }
+
+    double energy() {
+        if (incident.empty() || D0_size == 0) return CalcEnergy();
+        const State changed = previous ^ lattice;
+        int first = D0_size, last = -1;
+        if (!valid || changed.count() > N / 4 + 1) {
+            for (int i = 0; i < D0_size; ++i) {
+                const bool odd = (D0_product[i] & ~lattice).count() % 2;
+                terms[i] = (odd ? 1.0 : -1.0) * std::real(D0_coeff[i]);
+            }
+            first = 0;
+            last = D0_size - 1;
+            valid = true;
+        } else {
+            // A term toggles once per flipped site in its support, so even
+            // intersections cancel, including multi-qubit permutations.
+            for (int b = 0; b < N; ++b) if (changed[b]) {
+                for (int i : incident[b]) {
+                    terms[i] = -terms[i];
+                    first = std::min(first, i);
+                    last = std::max(last, i);
+                }
+            }
+        }
+        previous = lattice;
+        // RemoveValue requires the same floating-point nodes as CalcEnergy.
+        // Resume the ordered sum and stop only once the old tail is valid.
+        for (int i = first; i < D0_size; ++i) {
+            const double next = sums[i] - terms[i];
+            if (i >= last && std::memcmp(&next, &sums[i+1], sizeof next) == 0) break;
+            sums[i+1] = next;
+        }
+        return sums.back();
+    }
+};
+
+struct Step {
+    State arrival;
+    std::complex<double> factor;
+    double energy;
+    int op;
+};
+
+class Walk {
+    Diagonal diagonal;
+    std::vector<Step> path;
+    State root;
+    double root_energy = 0;
+    bool valid = false;
+
+    void replay() {
+        valid = false;
+        Energies[0] = diagonal.energy();
+        for (int i = 0; i < q; ++i) {
+            ApplyOperator(Sq[i]);
+            currD *= calc_d(Sq[i]);
+            currD_partial[i+1] = currD;
+            Energies[i+1] = diagonal.energy();
+        }
+    }
+
+public:
+    void evaluate() {
+        currD = currD_partial[0] = 1;
+#ifdef PMR_FULL_REPLAY
+        return replay();
+#endif
+        // Limit the number of stored states for long, wide walks.
+        if (size_t(q) > (64u * 1024 * 1024) / sizeof(Step)) return replay();
+
+        // Compare the actual inputs, including after rejected proposals.
+        // The sampler can restore its public arrays independently of this cache.
+        const int old = int(path.size());
+        int left = 0, tail = 0;
+        if (valid && root == lattice) {
+            while (left < old && left < q && path[left].op == Sq[left]) ++left;
+            while (tail < old-left && tail < q-left &&
+                   path[old-1-tail].op == Sq[q-1-tail]) ++tail;
+            lattice = left ? path[left-1].arrival : root;
+            if (tail) {
+                // A matching suffix in an open walk can start at a different state.
+                State join = lattice;
+                for (int i = left; i < q-tail; ++i) join ^= P_matrix[Sq[i]];
+                if (join != (old == tail ? root : path[old-tail-1].arrival)) tail = 0;
+            }
+        } else {
+            root = lattice;
+            root_energy = diagonal.energy();
+            valid = true;
+        }
+
+        if (q > old) path.insert(path.end()-tail, q-old, Step{});
+        if (q < old) path.erase(path.begin()+(q-tail), path.end()-tail);
+        for (int i = left; i < q-tail; ++i) {
+            ApplyOperator(Sq[i]);
+            path[i] = Step{lattice, calc_d(Sq[i]), diagonal.energy(), Sq[i]};
+        }
+        if (tail) lattice = path.back().arrival;
+
+        // Preserve multiplication order, even for complex or zero amplitudes.
+        Energies[0] = root_energy;
+        for (int i = 0; i < q; ++i) {
+            Energies[i+1] = path[i].energy;
+            currD *= path[i].factor;
+            currD_partial[i+1] = currD;
+        }
+    }
+};
+} // namespace pmr_walk
+#endif
+
 void GetEnergies(){
 #ifdef WORM_UPDATE
 	z = lattice;
 #endif
+#if defined(PMR_LEGACY_WALK) || defined(__FAST_MATH__)
 	currD = currD_partial[0] = 1;
 	for(int i=0;i<q;i++){
 		Energies[i] = CalcEnergy();
@@ -323,7 +465,12 @@ void GetEnergies(){
 		currD *= calc_d(Sq[i]);
 		currD_partial[i+1] = currD;
 	}
-	Energies[q] = CalcEnergy(); currEnergy = Energies[0];
+	Energies[q] = CalcEnergy();
+#else
+    static pmr_walk::Walk walk;
+    walk.evaluate();
+#endif
+    currEnergy = Energies[0];
 #ifdef DEFECT
 	lattice ^= defect_tau; // open walk: z_q = P_tau z_0, so undo the defect to return to the base state
 #endif
@@ -335,7 +482,7 @@ void GetEnergies(){
 
 ExExFloat GetWeight(){
 	d->CurrentLength=0; GetEnergies();
-	for(int i=0;i<=q;i++) d->AddElement(-beta*Energies[i]);
+	d->Rebuild(Energies, q+1, -beta);
 	return d->divdiffs[q] * beta_pow_factorial[q] * REALW(currD);
 }
 
