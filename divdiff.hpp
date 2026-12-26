@@ -48,6 +48,96 @@ private:
     }
 
 public:
+    // PMR_REFERENCE_AUX keeps the original h loops and all other optimizations.
+    // h stores normalized extended numbers. Compute a single recurrence
+    // step in units of the left exponent, preserving each rounding point.
+    // Exact powers of two commute with rounding in the normal range.
+    static bool fast_aux() {
+#if !defined(PMR_REFERENCE_DD) && !defined(PMR_REFERENCE_AUX) && !defined(__FAST_MATH__) && FLT_EVAL_METHOD == 0
+        return binary64() && std::fegetround() == FE_TONEAREST;
+#else
+        return false;
+#endif
+    }
+
+    // Descending tail. Carry the rounded result in the previous cell's
+    // original units while writing the normalized pair back at every step.
+    // This removes normalization from the dependency between iterations.
+    static int advance_aux(ExExFloat* row, int k, int stop, double delta) {
+        const auto u = bits(delta);
+        const unsigned field = unsigned(u >> 52) & 2047u;
+        if (delta == 0.) {
+            // Adding a signed zero leaves a nonzero normalized cell unchanged.
+            // Keep the original alignment for zero cells or extreme gaps.
+            for (; k > stop; --k) {
+                const auto& a = row[k-1];
+                const auto& b = row[k];
+                const long long gap = (long long)b.exponent - a.exponent;
+                if (gap < -256 || gap > 256 || a.mantissa == 0. ||
+                    !std::isfinite(b.mantissa)) break;
+            }
+            return k;
+        }
+        if (field < 723 || field > 1323) return k;
+        double carry = row[k].mantissa;
+        int units = row[k].exponent;
+        if (carry == 0. || !std::isfinite(carry)) return k;
+        for (; k > stop; --k) {
+            auto& a = row[k-1];
+            const long long gap = (long long)units - a.exponent;
+            if (gap < -200 || gap > 200 || a.mantissa == 0.) break;
+            // |delta| in [2^-300,2^301), |carry| in [2^-128,2^128).
+            // Even after alignment and division by k all factors are normal.
+            const double aligned = number(u + (std::uint64_t(gap) << 52));
+            const double next = a.mantissa + (carry * aligned) / k;
+            const auto result = bits(next);
+            const int e = int((result >> 52) & 2047u);
+            if (e < 895 || e > 1150) break;
+            const long long out = (long long)a.exponent + (e - 1022);
+            if (out < std::numeric_limits<int>::min() ||
+                out > std::numeric_limits<int>::max()) break;
+            carry = next;
+            units = a.exponent;
+            a.mantissa = number((result & ~(0x7ffULL << 52)) | (1022ULL << 52));
+            a.exponent = int(out);
+        }
+        return k; // First uncommitted cell, or stop on success.
+    }
+
+    template<bool Head, bool Remove>
+    static bool aux_step(ExExFloat& left, const ExExFloat& right,
+                         double delta, int k, int n) {
+        // Round the product before alignment. The field and gap limits
+        // bound its aligned magnitude to [2^-579, 2^578). Integer factors
+        // and divisors cost at most 31 bits. Keep the original divisions.
+        const auto product = bits(right.mantissa * delta);
+        const unsigned field = unsigned(product >> 52) & 2047u;
+        const long long gap = (long long)right.exponent - left.exponent;
+        if (field < 700 || field > 1344 || gap < -256 || gap > 256 ||
+            left.mantissa == 0.0) return false;
+        const double term = number(product + (std::uint64_t(gap) << 52));
+        double value;
+        if (Head) {
+            // Do not contract this product with the following addition.
+            const volatile double scaled = left.mantissa * (Remove ? n-k+1 : n);
+            value = (Remove ? scaled - term : scaled + term) / (Remove ? n : n-k+1);
+        } else {
+            const double step = term / k;
+            value = Remove ? left.mantissa - step : left.mantissa + step;
+        }
+        // Defer exact cancellation to the original operators, which retain
+        // a backend-specific exponent even when the mantissa becomes zero.
+        const auto u = bits(value);
+        const int e = int((u >> 52) & 2047u);
+        if (e == 0 || e == 2047) return false;
+        const long long exponent_out = (long long)left.exponent + (e - 1022);
+        if (exponent_out < std::numeric_limits<int>::min() ||
+            exponent_out > std::numeric_limits<int>::max()) return false;
+        left.mantissa = number((u & ~(0x7ffULL << 52)) | (1022ULL << 52));
+        left.exponent = int(exponent_out);
+        return true;
+    }
+
     // Requires ordinary binary64 round-to-nearest arithmetic, as in the
     // reference builds. Do not enable reassociation or fast-math.
     // Same operation order as the scalar recurrence. Products are rounded
@@ -466,20 +556,43 @@ void Rebuild(const double *inputs, int count, double scale) {
 #endif
 }
 
+protected:
+    void advance_tail(int last, int stop, double delta, bool fast) {
+        int k = last;
+#ifndef PMR_SCALAR_AUX_TAIL
+        if (fast) k = ExExFloat::advance_aux(h, k, stop, delta);
+#endif
+        for (; k > stop; --k) h[k-1] += h[k]*delta/k;
+    }
+
+public:
 void AddElement(double znew, int force_s = 0, double force_mu = 0){
 	int k,n,N; ExExFloat curr; n = CurrentLength; N = maxlen+extralen; z[n] = znew; CurrentLength++;
+    const bool fast = ExExFloat::fast_aux();
 	if(CurrentLength==1){
 		s = (force_s == 0) ? 1 : force_s;
 		mu = (force_mu == 0) ? z[0] : force_mu;
 		expmu.init_expmu(mu);
-		h[0] = 1; for(k=1;k<=N;k++) h[k] = h[k-1]/s;
-		if(mu != z[0]) for(k=N;k>0;k--) h[k-1] += h[k]*(z[0]-mu)/k;
+		h[0] = 1;
+#ifndef PMR_SCALAR_AUX_INIT
+        // Division by one reproduces the normalized first cell exactly.
+        if (fast && s == 1) std::fill(h + 1, h + N + 1, h[0]);
+        else
+#endif
+            for(k=1;k<=N;k++) h[k] = h[k-1]/s;
+		if(mu != z[0]) advance_tail(N, 0, z[0]-mu, fast);
 		curr = expmu*h[0]; for(k=0;k<s-1;k++) { ddd[k*maxlen] = curr; curr*=h[0];}
 		divdiffs[0].init_expmu(z[0]); // alternatively: divdiffs[0] = curr;
 	} else if(s_changed()||(CurrentLength>=maxlen)) AddAll(CurrentLength, force_s);
 	else{
-		for(k=N;k>n;k--) h[k-1] += h[k]*(z[n]-mu)/k; curr = expmu*h[n];
-		for(k=n;k>=1;k--) h[k-1] = (h[k-1]*n + h[k]*(z[n]-z[n-k]))/(n-k+1);
+		advance_tail(N, n, z[n]-mu, fast);
+        curr = expmu*h[n];
+		for(k=n;k>=1;k--) {
+#ifndef PMR_SCALAR_AUX_HEAD
+            if (fast && ExExFloat::aux_step<true, false>(h[k-1], h[k], z[n]-z[n-k], k, n)) continue;
+#endif
+            h[k-1] = (h[k-1]*n + h[k]*(z[n]-z[n-k]))/(n-k+1);
+        }
 		for(k=0;k<s-1;k++){
 			ddd[k*maxlen+n] = curr;
 			curr = ExExFloat::dot(ddd + k*maxlen, h, n);
@@ -490,10 +603,21 @@ void AddElement(double znew, int force_s = 0, double force_mu = 0){
 
 void RemoveElement(){ 
 	int k,n,N;
+    const bool fast = ExExFloat::fast_aux();
 	if(CurrentLength>=1){ 
 		n = CurrentLength - 1; N = maxlen+extralen;
-		for(k=1;k<=n;k++) h[k-1] = (h[k-1]*(n-k+1) - h[k]*(z[n]-z[n-k]))/n;
-		for(k=n+1;k<=N;k++) h[k-1] -= h[k]*(z[n]-mu)/k;
+		for(k=1;k<=n;k++) {
+#ifndef PMR_SCALAR_AUX_HEAD
+            if (fast && ExExFloat::aux_step<true, true>(h[k-1], h[k], z[n]-z[n-k], k, n)) continue;
+#endif
+            h[k-1] = (h[k-1]*(n-k+1) - h[k]*(z[n]-z[n-k]))/n;
+        }
+		for(k=n+1;k<=N;k++) {
+#ifndef PMR_SCALAR_AUX_TAIL
+            if (fast && ExExFloat::aux_step<false, true>(h[k-1], h[k], z[n]-mu, k, n)) continue;
+#endif
+            h[k-1] -= h[k]*(z[n]-mu)/k;
+        }
 		CurrentLength--;
 	}
 }

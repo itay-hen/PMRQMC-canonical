@@ -144,6 +144,47 @@ int main(int argc, char** argv) {
         record(probe_dd);
     }
 
+    // Exercise both sides of the scaling bounds, cancellation, zero and
+    // subnormal deltas. Emit the actual stored pair, including zero signs.
+    const double deltas[] = {0., -0., tiny, -tiny, 0x1p-301, -0x1p-300,
+                             0.375, -1., 1., 0x1p300, -0x1p301};
+    for (int gap : {-257,-256,-201,-200,-1,0,1,200,201,256,257}) {
+        for (double delta : deltas) {
+            for (int n : {1, 3, 53, 1001}) {
+                ExExFloat row[9];
+                for (int i=0; i<=8; ++i) {
+                    row[i] = (n == 1) ? 1. : (i%3 ? 0.8125 : -0.75);
+                    row[i].exponent += i*gap;
+                }
+                ExExFloat add=row[0], remove=add, tail=add;
+                if (!ExExFloat::fast_aux() ||
+                    !ExExFloat::aux_step<true,false>(add,row[1],delta,1,n))
+                    add = (add*n + row[1]*delta)/n;
+                if (!ExExFloat::fast_aux() ||
+                    !ExExFloat::aux_step<true,true>(remove,row[1],delta,1,n))
+                    remove = (remove*n - row[1]*delta)/n;
+                if (!ExExFloat::fast_aux() ||
+                    !ExExFloat::aux_step<false,true>(tail,row[1],delta,n+1,n))
+                    tail -= row[1]*delta/(n+1);
+                emit(add); emit(remove); emit(tail);
+                int k = ExExFloat::fast_aux() ? ExExFloat::advance_aux(row,8,0,delta) : 8;
+                for (; k>0; --k) row[k-1] += row[k]*delta/k;
+                for (const auto &cell : row) emit(cell);
+            }
+        }
+    }
+    for (int scale : {1, 2, 7, 16}) {
+        divdiff state(48,32);
+        state.AddElement(-0.,scale);
+        for (double v : {0.,-0.,tiny,-tiny,0x1p-301,-0x1p-300,1./1024,-1.,0.75}) {
+            state.AddElement(v);
+            record(state);
+            state.RemoveElement();
+            record(state);
+            state.AddElement(v);
+        }
+    }
+
     // Equidistant nodes have a closed form, including the confluent limit.
     for (double spacing : {0.0, 1./1024, 1., -1.}) {
         std::vector<double> grid(513);
@@ -176,6 +217,7 @@ def check(args, wd):
     if args.sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     for variant, options in (("reference", ["-DPMR_REFERENCE_DD"]), ("single", ["-DPMR_NO_DD_PREFIX"]),
+                             ("aux_off", ["-DPMR_REFERENCE_AUX"]),
                              ("fast", [])):
         sp.run([args.cxx, *flags, *options, "check.cpp", "-o", "check"], cwd=wd, check=True)
         result = sp.check_output(["./check", variant], cwd=wd, text=True)
@@ -191,7 +233,7 @@ def check(args, wd):
                 print(variant, "q=512 spacing", delta, "relative error", float(error))
                 if error > Decimal("1e-10"):
                     raise RuntimeError("equidistant node check failed")
-    if not all(filecmp.cmp(wd / "reference", wd / v, shallow=False) for v in ("single", "fast")):
+    if not all(filecmp.cmp(wd / "reference", wd / v, shallow=False) for v in ("single", "aux_off", "fast")):
         raise RuntimeError("divided-difference comparison failed")
     print("PASS", (wd / "fast").stat().st_size, "bytes of matching arithmetic and recurrence state")
 
