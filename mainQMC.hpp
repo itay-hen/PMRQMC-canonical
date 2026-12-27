@@ -679,9 +679,7 @@ double Metropolis(ExExFloat newWeight){
 #endif
 
 #ifdef PMR_V37
-#ifdef DEFECT
-#error "v37 closed proposals cannot be used in an open defect sector"
-#endif
+unsigned long long v37_changes=0;
 // Select independently of the current configuration. Keep the host
 // absolute-real weight, finite-order cutoff, and any fixed root sector.
 void v37_update(){
@@ -690,9 +688,23 @@ void v37_update(){
     for(int i=0;i<N;++i) root[i]=lattice[i];
     const auto previous=lattice;
     const auto old_word=word;
+#ifdef DEFECT
+    // Mark a uniformly random prefix. Require it to close and keep
+    // the rest of the word fixed so the defect displacement is unchanged.
+    int cut=std::uniform_int_distribution<int>(0,q)(rng);
+    std::bitset<N> delta;
+    for(int i=0;i<cut;i++) delta ^= P_matrix[Sq[i]];
+    if(delta.any()) return;
+    word.resize(cut);
+#endif
     double correction;
     const auto seed=std::uint64_t(rng())<<32;
     if(!engine.draw(root,word,seed^rng(),correction)) return;
+#ifdef DEFECT
+    word.insert(word.end(),old_word.begin()+cut,old_word.end());
+    // Include selection of the reverse mark at the new prefix length.
+    correction+=std::log((q+1.)/(word.size()+1.));
+#endif
     if(word.size()>=qmax){ qmax_achieved=1; return; }
     auto proposal=lattice;
     for(int i=0;i<N;++i) proposal[i]=root[i];
@@ -705,6 +717,7 @@ void v37_update(){
     auto weight=GetWeight();
     if(std::log(val(rng)) < weight.log_magnitude()-before+correction){
         currWeight=weight;
+        ++v37_changes;
     }else{
         lattice=z=previous;
         q=int(old_word.size()); std::copy(old_word.begin(),old_word.end(),Sq);

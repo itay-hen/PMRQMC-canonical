@@ -72,7 +72,8 @@ Options (all `-D` flags):
 `TIMED_BLOCK_ONLY` replaces the ordinary updates, so that each call of `update()` is one lift and its block draws.
 `TIMED_BLOCK_ONLY` is meant for tests. It is irreducible only when the block moves can create every operator cycle,
 which holds for single-spin flip operators on every spin but fails, for example, for four two-spin operators on a ring.
-The update works with the composite update and with `-DWORM_UPDATE`, and cannot be combined with `-DDEFECT`.
+The update works with the composite update, with `-DWORM_UPDATE` and with `-DDEFECT`. In the defect ensemble the walk
+runs from y to P_tau y, and the block's chain ends in its start state shifted by the part of tau inside the block.
 A run prints one line of counters (lifts, block draws, root changes, rejections).
 
     g++ -O3 -std=c++17 -DTIMED_BLOCK -o PMRQMC.bin PMRQMC.cpp
@@ -82,6 +83,9 @@ a three-spin model with complex coefficients; mixed with the ordinary updates, a
 `ABS_WEIGHTS`) and compares six observables in each with exact diagonalization. On a 16-spin triangular
 transverse-field model at beta = 4 (mean q = 67) the default settings reduced the variance of the energy at equal CPU
 time by a factor between 39 and 63 in one comparison of eight runs each; this is one model and not a general figure.
+`python3 tests/check_timed_block_defect.py` does the same in the defect ensemble: the stage ratios of the transverse-field
+chain and the mean expansion order against exact values, and for models whose weight changes sign the mean order
+against a run with the ordinary updates.
 The counter of calls is not checkpointed, and the MPI driver was not tested with the update.
 
 ## Staging
@@ -142,11 +146,12 @@ For the opt-in build, use C++17 or newer, add the flags below and link the indic
 
 The extra step uses the v37 word moves, including separated pairs, group refresh and a head worm with open rotation, both block samplers, exchange clusters, bridges, split/join, composite edits and Euler tours where applicable. It samples an auxiliary closed-word law with weight 1/q!. The host tests the full native target ratio with the reverse proposal correction log(q_new!) − log(q_old!). Open endpoints and unsupported proposals are rejected. Keep the native moves for connectivity. The block and cluster proposals need suitable supports and are subject to the dimension caps in the linked implementation. These small-system checks establish no speedup.
 
-The worm now honors NO_SPIN_FLIP. Combine it with INIT_SZ0 for the zero-magnetization trace of a conserving model. Prior builds could accept a single-spin root flip with both options enabled. Check old build records before using fixed-sector estimates. The optional v37 proposal is attempted on one eighth of ordinary update calls and rejects magnetization changes under NO_SPIN_FLIP. The host evaluates its absolute real weight. The open-defect ensemble is excluded.
+The worm now honors NO_SPIN_FLIP. Combine it with INIT_SZ0 for the zero-magnetization trace of a conserving model. Prior builds could accept a single-spin root flip with both options enabled. Check old build records before using fixed-sector estimates. The optional v37 proposal is attempted on one eighth of ordinary update calls and rejects magnetization changes under NO_SPIN_FLIP. The host evaluates its absolute real weight. For DEFECT choose a prefix length uniformly from zero through q. Reject nonclosing prefixes and keep the suffix unchanged. The factorial correction uses the two prefix lengths. Multiply by (q_old+1)/(q_new+1) to account for marking the reverse prefix.
 
-Timed updates now mask the periodic transfer product by the current total magnetization before drawing a new root under NO_SPIN_FLIP. This also covers nonzero magnetization sectors. The original implementation could leave the sector even after one block draw.
+Timed updates now mask the periodic or defect-twisted transfer product by the current total magnetization before drawing a new root under NO_SPIN_FLIP. This also covers nonzero magnetization sectors. The original implementation could leave the sector even after one block draw.
 
     python3 tests/sector_ed.py
     python3 tests/sector_ed.py "$UPMR_GENERAL"
+    python3 tests/check_timed_block_defect.py 12 "$UPMR_GENERAL"
 
-Each checked build tests 64 fresh initializations, followed by ten independent chains on the four-site Heisenberg ring. It checks the root magnetization after every update and compares energy and diagonal energy with diagonalization in the six-state sector.
+The last command checks the mean expansion order and all four stage ratios on a four-site open walk with and without timed blocks. The sector test checks 64 fresh initializations, followed by ten independent chains on the four-site Heisenberg ring. It checks the root magnetization after every update and compares energy and diagonal energy with diagonalization in the six-state sector.
