@@ -136,22 +136,22 @@ The original code is licensed under a Creative Commons Attribution 4.0 Internati
 (http://creativecommons.org/licenses/by/4.0/), as stated in its source headers; the modifications are released under
 the same license. Please cite Barash, Babakhani and Hen (2024) for the code and the paper above for the estimators.
 
-## Optional v37 proposals
+## Optional native v37 spin updates
 
-Use the [UPMR general source at 516ad80](https://github.com/itay-hen/upmr-qmc/tree/516ad8072888e6a75753be344e20125e0c0623ae/general) from [upmr-qmc PR 1](https://github.com/itay-hen/upmr-qmc/pull/1). Set UPMR_GENERAL to that directory's absolute path. The usual build remains independent of it.
+Set UPMR_GENERAL to the absolute path of [upmr-qmc/general at 6d869d9](https://github.com/itay-hen/upmr-qmc/tree/6d869d9e96a62937ef8e0679addfbe8b5e99cd71/general) from [upmr-qmc PR 1](https://github.com/itay-hen/upmr-qmc/pull/1). The default build is independent of this checkout. The [shared spin-½ API](https://github.com/itay-hen/upmr-qmc/blob/6d869d9e96a62937ef8e0679addfbe8b5e99cd71/general/SPIN_HALF.md) evaluates the physical PMR modulus at the requested β with packed XOR flips and parity masks. It supports local and subcycle moves, both re-rooting laws, reversal, exchange, relation refresh, worm and rotation, both block samplers, clusters, bridges, split/join, composite edits and Euler tours.
 
-For the opt-in build, use C++17 or newer, add the flags below and link the indicated source as a separate translation unit. The tests below build directly from this path. No network access is needed at run time.
+Compile closed_proposal.cpp as a separate C++17 translation unit. Add -DPMR_V37 and the include path to the host, then link v37.o. No network access is needed at run time.
 
-    -DPMR_V37 -I"$UPMR_GENERAL" "$UPMR_GENERAL/closed_proposal.cpp"
+    c++ -O3 -std=c++17 -c "$UPMR_GENERAL/closed_proposal.cpp" -o v37.o
 
-The extra step uses the v37 word moves, including separated pairs, group refresh and a head worm with open rotation, both block samplers, exchange clusters, bridges, split/join, composite edits and Euler tours where applicable. It samples an auxiliary closed-word law with weight 1/q!. The host tests the full native target ratio with the reverse proposal correction log(q_new!) − log(q_old!). Open endpoints and unsupported proposals are rejected. Keep the native moves for connectivity. The block and cluster proposals need suitable supports and are subject to the dimension caps in the linked implementation. These small-system checks establish no speedup.
+The default host draw uses the mixture. To choose a particular kernel compile the host C++ code with e.g. -DPMR_SPIN_MOVE=timed, -DPMR_SPIN_MOVE=confluent or -DPMR_SPIN_MOVE=supported_worm. Missing supports and open endpoints give self-loops. Keep the ordinary updates for connectivity. A different host measure requires the full target ratio and the reverse proposal correction from the engine. The tests below exercise small models. Measure the slow observable separately before choosing a production schedule.
 
-The worm now honors NO_SPIN_FLIP. Combine it with INIT_SZ0 for the zero-magnetization trace of a conserving model. Prior builds could accept a single-spin root flip with both options enabled. Check old build records before using fixed-sector estimates. The optional v37 proposal is attempted on one eighth of ordinary update calls and rejects magnetization changes under NO_SPIN_FLIP. The host evaluates its absolute real weight. For DEFECT choose a prefix length uniformly from zero through q. Reject nonclosing prefixes and keep the suffix unchanged. The factorial correction uses the two prefix lengths. Multiply by (q_old+1)/(q_new+1) to account for marking the reverse prefix.
+The worm honors NO_SPIN_FLIP. Combine it with INIT_SZ0 for the zero-magnetization trace of a conserving model. Earlier builds could accept a single-spin flip with both options enabled. Check old build records before reusing fixed-sector estimates.
 
-Timed updates now mask the periodic or defect-twisted transfer product by the current total magnetization before drawing a new root under NO_SPIN_FLIP. This also covers nonzero magnetization sectors. The original implementation could leave the sector even after one block draw.
+One in eight ordinary calls selects the physical spin sampler, with the current particle count fixed under NO_SPIN_FLIP. The ordinary real trace uses its transition directly. For DEFECT, mark a uniform prefix, reject if it does not close and preserve the suffix. Include the physical prefix correction and the reverse mark factor (q_old+1)/(q_new+1) in the full host test. The sector test checks fresh initializations, monitors magnetization after every update and compares the energy and diagonal energy of a four-site Heisenberg ring with the exact six-state sector. The open test checks mean expansion order and four stage ratios.
+
+The native timed block now filters periodic and defect-twisted root draws by total magnetization, including nonzero sectors. The open test runs with and without timed blocks.
 
     python3 tests/sector_ed.py
     python3 tests/sector_ed.py "$UPMR_GENERAL"
     python3 tests/check_timed_block_defect.py 12 "$UPMR_GENERAL"
-
-The last command checks the mean expansion order and all four stage ratios on a four-site open walk with and without timed blocks. The sector test checks 64 fresh initializations, followed by ten independent chains on the four-site Heisenberg ring. It checks the root magnetization after every update and compares energy and diagonal energy with diagonalization in the six-state sector.

@@ -1,5 +1,5 @@
 #ifdef PMR_V37
-#include "closed_proposal.hpp"
+#include "spin_half.hpp"
 #endif
 //
 // This program implements Permutation Matrix Representation Quantum Monte Carlo for arbitrary spin-1/2 Hamiltonians.
@@ -683,7 +683,17 @@ unsigned long long v37_changes=0;
 // Select independently of the current configuration. Keep the host
 // absolute-real weight, finite-order cutoff, and any fixed root sector.
 void v37_update(){
-    static thread_local pmr37::Proposal engine(pmr37::List(N,2),pmr37::binary(N,Nop,P_matrix));
+    int sector=-1;
+#ifdef NO_SPIN_FLIP
+    sector=int(lattice.count());
+#endif
+    static const auto model=pmr37::spin_model(N,Nop,P_matrix,D0_size,D0_product,D0_coeff,
+                               D_size,D_product,D_coeff);
+    static const bool real=model.is_real();
+    static thread_local std::unique_ptr<pmr37::SpinHalf> native;
+    if(!native || native->sector()!=sector || native->inverse_temperature()!=beta)
+        native.reset(new pmr37::SpinHalf(model,beta,sector));
+    auto& engine=*native;
     pmr37::List root(N), word(Sq,Sq+q);
     for(int i=0;i<N;++i) root[i]=lattice[i];
     const auto previous=lattice;
@@ -699,7 +709,7 @@ void v37_update(){
 #endif
     double correction;
     const auto seed=std::uint64_t(rng())<<32;
-    if(!engine.draw(root,word,seed^rng(),correction)) return;
+    if(!engine.draw(root,word,seed^rng(),correction,pmr37::host_move)) return;
 #ifdef DEFECT
     word.insert(word.end(),old_word.begin()+cut,old_word.end());
     // Include selection of the reverse mark at the new prefix length.
@@ -715,7 +725,16 @@ void v37_update(){
     lattice=z=proposal;
     q=int(word.size()); std::copy(word.begin(),word.end(),Sq);
     auto weight=GetWeight();
-    if(std::log(val(rng)) < weight.log_magnitude()-before+correction){
+    // For the ordinary real trace the inner transition already samples
+    // the exact physical weight. Only different measures need a correction.
+#if defined(DEFECT) || defined(ENERGY_TABLE)
+    const bool exact=false;
+#elif defined(ABS_WEIGHTS)
+    const bool exact=true;
+#else
+    const bool exact=real;
+#endif
+    if(exact || std::log(val(rng)) < weight.log_magnitude()-before+correction){
         currWeight=weight;
         ++v37_changes;
     }else{
