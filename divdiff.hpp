@@ -311,6 +311,9 @@ public:
 		}
 	}
 	double get_double(){ return ldexp(mantissa,exponent);}
+    double log_magnitude() const {
+        return std::log(std::fabs(mantissa)) + double(exponent)*std::log(2.);
+    }
 	int sgn(){ return (mantissa > 0.0) - (mantissa < 0.0);}
 	ExExFloat abs(){ExExFloat res; res.mantissa = fabs(mantissa); res.exponent = exponent; return res;}
 	ExExFloat SqRt(){ ExExFloat res;

@@ -211,7 +211,17 @@ void redraw(Block& b, State& root, std::vector<Event>& path){
 		for(size_t a=0;a<E.size();a++){ double* out = &g[E[a].j*d]; const double* in = &f[E[a].i*d]; for(int j=0;j<d;j++) out[j] += in[j]*E[a].w; }
 		normalize(&g[0],d*d); f.swap(g);
 	}
-	w.resize(d); for(int j=0;j<d;j++) w[j] = f[j*d+j];
+	w.resize(d);
+    for(int j=0;j<d;j++){
+        w[j] = f[j*d+j];
+#ifdef NO_SPIN_FLIP
+        // Condition on the magnetization of the current sector, including
+        // the exterior. A diagonal entry alone enforces only periodicity.
+        State trial = root;
+        decode(b,j,trial);
+        if(trial.count()!=root.count()) w[j]=0;
+#endif
+    }
 	int h = draw(w), x = h;
 	table.assign((mat.size()+1)*d,0.0); table[h] = 1;
 	for(size_t k=0;k<mat.size();k++){

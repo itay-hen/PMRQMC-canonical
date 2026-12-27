@@ -1,3 +1,6 @@
+#ifdef PMR_V37
+#include "closed_proposal.hpp"
+#endif
 //
 // This program implements Permutation Matrix Representation Quantum Monte Carlo for arbitrary spin-1/2 Hamiltonians.
 //
@@ -675,6 +678,40 @@ double Metropolis(ExExFloat newWeight){
 #define TIMED_BLOCK_HOOK
 #endif
 
+#ifdef PMR_V37
+#ifdef DEFECT
+#error "v37 closed proposals cannot be used in an open defect sector"
+#endif
+// Select independently of the current configuration. Keep the host
+// absolute-real weight, finite-order cutoff, and any fixed root sector.
+void v37_update(){
+    static thread_local pmr37::Proposal engine(pmr37::List(N,2),pmr37::binary(N,Nop,P_matrix));
+    pmr37::List root(N), word(Sq,Sq+q);
+    for(int i=0;i<N;++i) root[i]=lattice[i];
+    const auto previous=lattice;
+    const auto old_word=word;
+    double correction;
+    const auto seed=std::uint64_t(rng())<<32;
+    if(!engine.draw(root,word,seed^rng(),correction)) return;
+    if(word.size()+2>=qmax){ qmax_achieved=1; return; }
+    auto proposal=lattice;
+    for(int i=0;i<N;++i) proposal[i]=root[i];
+#ifdef NO_SPIN_FLIP
+    if(proposal.count()!=previous.count()) return;
+#endif
+    double before=currWeight.log_magnitude();
+    lattice=z=proposal;
+    q=int(word.size()); std::copy(word.begin(),word.end(),Sq);
+    auto weight=GetWeight();
+    if(std::log(val(rng)) < weight.log_magnitude()-before+correction){
+        currWeight=weight;
+    }else{
+        lattice=z=previous;
+        q=int(old_word.size()); std::copy(old_word.begin(),old_word.end(),Sq);
+        currWeight=GetWeight();
+    }
+}
+#endif
 #ifdef WORM_UPDATE
 
 #define WORM_BREAK_PROBABILITY 0.1
@@ -818,6 +855,9 @@ void worm_update(){  // employing worm update in addition to other updates
 			}
 		}
 	} else if(distance_from_identity==0){ // flip of a random spin
+#ifdef NO_SPIN_FLIP
+		return; // same restriction as in the ordinary update
+#endif
 		p = diceN(rng);	lattice.flip(p); newWeight = UpdateWeight();
 		if(val(rng) < Metropolis(newWeight)) currWeight = newWeight;
 			else { lattice.flip(p); currWeight = UpdateWeight();}
@@ -827,6 +867,9 @@ void worm_update(){  // employing worm update in addition to other updates
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); }
 	TIMED_BLOCK_HOOK
+#ifdef PMR_V37
+    if(val(rng)<.125){ v37_update(); return; }
+#endif
 	do worm_update(); while(distance_from_identity);
 }
 
@@ -835,6 +878,9 @@ void update(){
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); };
 	TIMED_BLOCK_HOOK
+#ifdef PMR_V37
+    if(val(rng)<.125){ v37_update(); return; }
+#endif
 	int i,m,p,r,u,oldq,cont; double oldE, oldE2, v = Nop>0 ? val(rng) : 1; ExExFloat newWeight; double Rfactor;
 	if(v < 0.8){ // composite update
 		Rfactor = 1; oldq = q; memcpy(Sq_backup,Sq,q*sizeof(int)); memcpy(cycles_used_backup,cycles_used,Ncycles*sizeof(int));
