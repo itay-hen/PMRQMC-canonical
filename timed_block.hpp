@@ -1,5 +1,5 @@
 //
-// Timed block heat bath for closed PMR walks (opt-in, compile with -DTIMED_BLOCK).
+// Timed block heat bath for PMR walks (opt-in, compile with -DTIMED_BLOCK).
 //
 // The closed walk is lifted to event times drawn from their exact conditional law. The history of a small
 // block of spins is then redrawn given the history of all other spins: virtual events are added at a rate
@@ -9,14 +9,14 @@
 // exponential weight. When the code samples |Re(prod d_k)| and some coefficient is complex, each block draw
 // is accepted with the ratio of |cos(phase)|, which restores the code's own weight.
 //
+// With -DDEFECT the walk runs from y to P_tau y. The same update applies: the block's chain then ends in its
+// start state shifted by the part of tau inside the block, instead of closing on itself.
+//
 // Options: TIMED_BLOCK_CAP (largest block dimension, default 4: single spins and pairs),
 // TIMED_BLOCK_PERIOD (ordinary updates between calls, default N), TIMED_BLOCK_DRAWS (block draws per call,
 // default N), TIMED_BLOCK_SLACK (extra virtual rate, default 1), TIMED_BLOCK_ONLY (no ordinary updates).
 //
 
-#ifdef DEFECT
-#error "TIMED_BLOCK acts on closed walks and cannot be combined with DEFECT"
-#endif
 #ifndef TIMED_BLOCK_CAP
 #define TIMED_BLOCK_CAP 4
 #endif
@@ -64,6 +64,13 @@ inline std::complex<double> amp(int k, const State& s){ // d_k at the state reac
 }
 inline int encode(const Block& b, const State& s){ int h = 0; for(size_t i=0;i<b.site.size();i++) if(s[b.site[i]]) h |= 1<<i; return h; }
 inline void decode(const Block& b, int h, State& s){ for(size_t i=0;i<b.site.size();i++) s[b.site[i]] = (h>>i)&1; }
+inline State twist(){ // end state of the walk relative to its start: zero for closed walks, tau for the defect ensemble
+#ifdef DEFECT
+	return defect_tau;
+#else
+	return State();
+#endif
+}
 inline void fail(const char* msg){ std::cout << "Error in timed block update: " << msg << std::endl; exit(1); }
 
 void setup(){
@@ -201,7 +208,7 @@ void redraw(Block& b, State& root, std::vector<Event>& path){
 		if(kind) A = matrix(b,s,0);
 		prev = end;
 	}
-	if(s != root) fail("walk is not closed");
+	if(s != (root ^ twist())) fail("walk does not end where it should");
 	int d = b.d; grids += mat.size();
 	f.assign(d*d,0.0); g.assign(d*d,0.0);
 	for(int j=0;j<d;j++) f[j*d+j] = 1;
@@ -211,8 +218,9 @@ void redraw(Block& b, State& root, std::vector<Event>& path){
 		for(size_t a=0;a<E.size();a++){ double* out = &g[E[a].j*d]; const double* in = &f[E[a].i*d]; for(int j=0;j<d;j++) out[j] += in[j]*E[a].w; }
 		normalize(&g[0],d*d); f.swap(g);
 	}
-	w.resize(d); for(int j=0;j<d;j++) w[j] = f[j*d+j];
-	int h = draw(w), x = h;
+	int tw = encode(b,twist());
+	w.resize(d); for(int j=0;j<d;j++) w[j] = f[(j^tw)*d+j];
+	int h = draw(w), x = h^tw;
 	table.assign((mat.size()+1)*d,0.0); table[h] = 1;
 	for(size_t k=0;k<mat.size();k++){
 		double* row = &table[k*d];

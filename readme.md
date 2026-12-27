@@ -72,7 +72,8 @@ Options (all `-D` flags):
 `TIMED_BLOCK_ONLY` replaces the ordinary updates, so that each call of `update()` is one lift and its block draws.
 `TIMED_BLOCK_ONLY` is meant for tests. It is irreducible only when the block moves can create every operator cycle,
 which holds for single-spin flip operators on every spin but fails, for example, for four two-spin operators on a ring.
-The update works with the composite update and with `-DWORM_UPDATE`, and cannot be combined with `-DDEFECT`.
+The update works with the composite update, with `-DWORM_UPDATE` and with `-DDEFECT`. In the defect ensemble the walk
+runs from y to P_tau y, and the block's chain ends in its start state shifted by the part of tau inside the block.
 A run prints one line of counters (lifts, block draws, root changes, rejections).
 
     g++ -O3 -std=c++17 -DTIMED_BLOCK -o PMRQMC.bin PMRQMC.cpp
@@ -82,6 +83,9 @@ a three-spin model with complex coefficients; mixed with the ordinary updates, a
 `ABS_WEIGHTS`) and compares six observables in each with exact diagonalization. On a 16-spin triangular
 transverse-field model at beta = 4 (mean q = 67) the default settings reduced the variance of the energy at equal CPU
 time by a factor between 39 and 63 in one comparison of eight runs each; this is one model and not a general figure.
+`python3 tests/check_timed_block_defect.py` does the same in the defect ensemble: the stage ratios of the transverse-field
+chain and the mean expansion order against exact values, and for models whose weight changes sign the mean order
+against a run with the ordinary updates.
 The counter of calls is not checkpointed, and the MPI driver was not tested with the update.
 
 ## Staging
