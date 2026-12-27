@@ -664,6 +664,17 @@ double Metropolis(ExExFloat newWeight){
 	return min(1.0,fabs((newWeight/currWeight).get_double()));
 }
 
+#ifdef TIMED_BLOCK
+#include "timed_block.hpp"   // opt-in timed block heat bath for closed walks
+#ifdef TIMED_BLOCK_ONLY
+#define TIMED_BLOCK_HOOK { timed_block_update(); return; }
+#else
+#define TIMED_BLOCK_HOOK { static unsigned long long calls_ = 0; if(++calls_ % (TIMED_BLOCK_PERIOD) == 0) timed_block_update(); }
+#endif
+#else
+#define TIMED_BLOCK_HOOK
+#endif
+
 #ifdef WORM_UPDATE
 
 #define WORM_BREAK_PROBABILITY 0.1
@@ -815,6 +826,7 @@ void worm_update(){  // employing worm update in addition to other updates
 
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); }
+	TIMED_BLOCK_HOOK
 	do worm_update(); while(distance_from_identity);
 }
 
@@ -822,6 +834,7 @@ void update(){
 
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); };
+	TIMED_BLOCK_HOOK
 	int i,m,p,r,u,oldq,cont; double oldE, oldE2, v = Nop>0 ? val(rng) : 1; ExExFloat newWeight; double Rfactor;
 	if(v < 0.8){ // composite update
 		Rfactor = 1; oldq = q; memcpy(Sq_backup,Sq,q*sizeof(int)); memcpy(cycles_used_backup,cycles_used,Ncycles*sizeof(int));

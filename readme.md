@@ -12,7 +12,7 @@ real-time correlators". Comments in the code refer to it as "the note".
 
 ## What changed
 
-All changes are in `mainQMC.hpp` and `PMRQMC.cpp`; `parameters.hpp` only gained `#ifndef` guards so that
+All changes are in `mainQMC.hpp` and `PMRQMC.cpp` (the timed block heat bath, item 5, is in `timed_block.hpp`); `parameters.hpp` only gained `#ifndef` guards so that
 `Tsteps`, `steps` and `stepsPerMeasurement` can be set with `-D` flags.
 
 1. **Word-marginalized estimator for custom observables (default).** The public estimator of an off-diagonal term
@@ -42,9 +42,47 @@ All changes are in `mainQMC.hpp` and `PMRQMC.cpp`; `parameters.hpp` only gained 
      The checkpoint format differs from upstream.
    - `RB_MAX_WORDS` (default 2e6): limit on the number of words per window length.
 
+5. **Timed block heat bath** (`-DTIMED_BLOCK`, opt-in). See the next section.
+
 C++17 is needed for `-DDEFECT`; the closed-walk build also compiles with C++11. `beta` must be set in
 `parameters.hpp` (a `-Dbeta=...` flag clashes with a name in `<random>`). The MPI driver `PMRQMC_mpi.cpp` is
 unchanged and was not tested with the new code.
+
+## Timed block heat bath (`-DTIMED_BLOCK`)
+
+An optional update for closed walks, in `timed_block.hpp`. It is off by default; without the flag the program and its
+random stream are unchanged. The update lifts the closed walk to event times drawn from their exact conditional law,
+redraws the root value and the complete history of a small block of spins given the history of all other spins, and
+discards the times. The block is redrawn by a heat bath: virtual events are added at a rate that makes the total
+diagonal rate constant, and the block states on the resulting grid are resampled from the product of transfer matrices
+with periodic closure. Operators that act inside the block are created and removed freely; an operator that also acts
+outside the block stays at its time but may be exchanged for another operator with the same action outside. The
+construction follows `trajectory.hpp` of [upmr-qmc](https://github.com/itay-hen/upmr-qmc).
+
+The heat bath targets the product of the |d_k| and the time-ordered exponential weight. When the program samples
+|Re(prod d_k)| (the default) and some coefficient is complex, each block draw is accepted with the ratio of the
+|cos| of the phases, which restores the program's own weight; with real coefficients or `-DABS_WEIGHTS` every draw is
+accepted.
+
+Options (all `-D` flags):
+`TIMED_BLOCK_PERIOD` is the number of ordinary updates between calls (default N);
+`TIMED_BLOCK_DRAWS` is the number of block draws per call, which share one lift (default N);
+`TIMED_BLOCK_CAP` is the largest block dimension (default 4: single spins and the pairs on which a two-spin operator acts);
+`TIMED_BLOCK_SLACK` is the extra virtual rate (default 1);
+`TIMED_BLOCK_ONLY` replaces the ordinary updates, so that each call of `update()` is one lift and its block draws.
+`TIMED_BLOCK_ONLY` is meant for tests. It is irreducible only when the block moves can create every operator cycle,
+which holds for single-spin flip operators on every spin but fails, for example, for four two-spin operators on a ring.
+The update works with the composite update and with `-DWORM_UPDATE`, and cannot be combined with `-DDEFECT`.
+A run prints one line of counters (lifts, block draws, root changes, rejections).
+
+    g++ -O3 -std=c++17 -DTIMED_BLOCK -o PMRQMC.bin PMRQMC.cpp
+
+`python3 tests/check_timed_block.py` builds sixteen cases, two of them reference runs with the ordinary updates (transverse-field, XX, rotated Heisenberg, a signed model and
+a three-spin model with complex coefficients; mixed with the ordinary updates, alone, with the worm update and with
+`ABS_WEIGHTS`) and compares six observables in each with exact diagonalization. On a 16-spin triangular
+transverse-field model at beta = 4 (mean q = 67) the default settings reduced the variance of the energy at equal CPU
+time by a factor between 39 and 63 in one comparison of eight runs each; this is one model and not a general figure.
+The counter of calls is not checkpointed, and the MPI driver was not tested with the update.
 
 ## Staging
 
