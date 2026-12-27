@@ -693,7 +693,7 @@ void v37_update(){
     double correction;
     const auto seed=std::uint64_t(rng())<<32;
     if(!engine.draw(root,word,seed^rng(),correction)) return;
-    if(word.size()+2>=qmax){ qmax_achieved=1; return; }
+    if(word.size()>=qmax){ qmax_achieved=1; return; }
     auto proposal=lattice;
     for(int i=0;i<N;++i) proposal[i]=root[i];
 #ifdef NO_SPIN_FLIP

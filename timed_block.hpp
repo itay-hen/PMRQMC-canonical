@@ -256,6 +256,9 @@ std::complex<double> product(const State& root, const std::vector<Event>& path){
 } // namespace timed_block
 
 void timed_block_update(){ // one lift, TIMED_BLOCK_DRAWS block draws, then back to the PMR configuration
+    // The timed kernel reserves two slots. Apply the same support
+    // restriction to its input when other kernels can fill those slots.
+    if(q+2>=qmax){ qmax_achieved=1; return; }
 	using namespace timed_block;
 	if(!ready) setup();
 	if(blocks.empty()) return;
