@@ -173,6 +173,14 @@ void save_QMC_data(int printout = 1){
 #endif
 	fout(elapsed);
 	foutput.close();
+	if(!foutput){
+		std::cerr << "Error writing " << fname << std::endl;
+#ifdef MPI_VERSION
+		MPI_Abort(MPI_COMM_WORLD,1);
+#else
+		exit(1);
+#endif
+	}
 #ifdef DEFECT
 	stage_save();
 #endif
@@ -185,7 +193,7 @@ int check_QMC_data(){
 	if(mpi_rank==0 && mpi_size>0){
 		r = 1;
 		for(i=0;i<mpi_size;i++){
-			sprintf(fname,"qmc_data_%d.dat",mpi_rank);
+			sprintf(fname,"qmc_data_%d.dat",i);
 			std::ifstream finput(fname,std::ios::binary);
 			g = finput.good(); if(g) finput.close(); r = r && g;
 		}
@@ -1405,4 +1413,45 @@ double compute_derived_observable(int n){ // we compute the derived observables
 		case 1 : R = beta*(mean_O[Nobservables+7] - mean_O[Nobservables+6]*mean_O[Nobservables+6]); break;
 	}
 	return R;
+}
+
+// Time bins may still be correlated. For a smooth statistic, ordered
+// leave-one-out estimates are proportional (after centering) to the bin
+// influences. Estimate the variance multiplier with Geyer's initial monotone
+// sequence of paired autocovariances. Keep the independent-bin floor and
+// require a resolved positive first lag before inflating an error. Very few
+// bins, or a chain stuck in one sector, still require independent runs.
+inline double bin_error_factor(const double* x, int n) {
+    if (n < 16) return 1.0;
+    double mean = 0;
+    for (int i = 0; i < n; ++i) mean += x[i] - x[0];
+    mean = x[0] + mean / n;
+    auto cov = [&](int lag) {
+        double c = 0;
+        for (int i = lag; i < n; ++i) c += (x[i] - mean) * (x[i-lag] - mean);
+        return c;
+    };
+    const double c0 = cov(0), c1 = cov(1);
+    if (!(c0 > 0 && c1 > 1.96 * c0 / std::sqrt(double(n)))) return 1.0;
+    double pair = c0 + c1, sum = pair;
+    for (int lag = 2; lag + 1 <= n / 4; lag += 2) {
+        const double next = cov(lag) + cov(lag + 1);
+        if (next <= 0) break;
+        if (next < pair) pair = next;
+        sum += pair;
+    }
+    return std::sqrt(2 * sum / c0 - 1);
+}
+
+// Center numerator and sign together. This form is finite at zero mean
+// numerator and leaves the point estimator's bias correction unchanged.
+inline double ratio_bin_error(const double* num, const double* sign,
+                              double num_mean, double sign_mean) {
+    std::vector<double> residual(Nbins);
+    double ss = 0;
+    for (int i = 0; i < Nbins; ++i) {
+        residual[i] = (num[i] - num_mean / sign_mean * sign[i]) / sign_mean;
+        ss += residual[i] * residual[i];
+    }
+    return std::sqrt(ss / Nbins / (Nbins - 1)) * bin_error_factor(residual.data(), Nbins);
 }
