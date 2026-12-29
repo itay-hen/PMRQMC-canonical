@@ -11,26 +11,72 @@
 // L. Gupta, L. Barash, I. Hen, Calculating the divided differences of the exponential function by addition and removal of inputs, Computer Physics Communications 254, 107385 (2020)
 //
 
-#include"mainQMC.hpp"
-#include<mpi.h>
+#include <mpi.h>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include "mainQMC.hpp"
 
 double elapsed_time;
 double mean_derived_O[N_derived_observables], stdev_derived_O[N_derived_observables], jackknife_O[N_derived_observables], jackknife_sum[N_derived_observables], sgn_meanJ, sgn_varianceJ;
 double sgn_mean, sgn_variance, sgn_stdev;
-void signalHandler(int signum){	if(save_data_flag==0) save_data_flag = 1; }
+// Flush pending diagnostics before the last rendezvous. A failed shutdown
+// must not be mistaken for a successful job (or a retryable checkpoint).
+static int finish_mpi(int status) {
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    if (MPI_Barrier(MPI_COMM_WORLD) != MPI_SUCCESS) {
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        return 1;
+    }
+    if (MPI_Finalize() != 0) {
+        std::cerr << "MPI_Finalize failed\n";
+        return 1;
+    }
+    return status;
+}
 
-void compute(){
+// The handler only sets a local flag. All ranks poll at safe update
+// boundaries. A rank that finishes early (including on restart) stays in
+// the poll until every rank finishes or any rank requests a checkpoint.
+static volatile std::sig_atomic_t checkpoint_requested = 0;
+void signalHandler(int) { checkpoint_requested = 1; }
+
+static bool checkpoint_poll(bool done) {
+#ifdef SAVE_UNFINISHED_CALCULATION
+    do {
+        int state = checkpoint_requested ? 2 : (done ? 0 : 1), global = 0;
+        MPI_Allreduce(&state, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (global == 2) { save_QMC_data(); return true; }
+        if (global == 0) break;
+    } while (done);
+#endif
+    return false;
+}
+
+static bool checkpoint_due() {
+#ifdef SAVE_UNFINISHED_CALCULATION
+    static unsigned count = 0;
+    return (++count % 4096 == 0) && checkpoint_poll(false);
+#else
+    return false;
+#endif
+}
+
+bool compute(){
 	if(!resume_calc) std::cout << "Starting calculation for MPI process No. " << mpi_rank << ", RNG seed = " << rng_seed << std::endl; fflush(stdout);
 	if(TstepsFinished){
 		if(step>0 && step<stepsPerMeasurement && measurement_step<measurements){
-			for(;step<stepsPerMeasurement;step++) update(); measure(); measurement_step++;
+			for(;step<stepsPerMeasurement;step++) { if(checkpoint_due()) return false; update(); } measure(); measurement_step++;
 		}
 	} else{
-		for(;step<Tsteps;step++) update(); TstepsFinished = 1;
+		for(;step<Tsteps;step++) { if(checkpoint_due()) return false; update(); } TstepsFinished = 1;
 	}
 	for(;measurement_step<measurements;measurement_step++){
-		for(step=0;step<stepsPerMeasurement;step++) update(); measure();
+		for(step=0;step<stepsPerMeasurement;step++) { if(checkpoint_due()) return false; update(); } measure();
 	}
+	if(checkpoint_poll(true)) return false;
 #ifdef SAVE_COMPLETED_CALCULATION
 	save_QMC_data(0);
 #endif
@@ -38,6 +84,7 @@ void compute(){
 	elapsed_time = MPI_Wtime()-start_time;
 	std::cout << "Calculation completed for MPI process No. " << mpi_rank
 	          << ", elapsed time = " << elapsed_time << " seconds" << std::endl; fflush(stdout);
+	return true;
 }
 
 void process_single_run(){
@@ -51,11 +98,12 @@ void process_single_run(){
 		for(i=0;i<Nbins;i++) over_bins_sum[k] += (bin_mean[k][i] - Rsum[k])*(bin_mean[k][i] - Rsum[k]); over_bins_sum[k] /= (Nbins*(Nbins-1));
 		for(i=0;i<Nbins;i++) over_bins_sum_cov[k] += (bin_mean[k][i] - Rsum[k])*(bin_mean_sgn[i] - sgn_mean); over_bins_sum_cov[k] /= (Nbins*(Nbins-1));
 		mean_O_backup[k] = mean_O[k] = Rsum[k]/sgn_mean*(1 + sgn_variance/sgn_mean/sgn_mean) - over_bins_sum_cov[k]/sgn_mean/sgn_mean;
-		stdev_O[k] = fabs(Rsum[k]/sgn_mean)*sqrt(over_bins_sum[k]/Rsum[k]/Rsum[k] + sgn_variance/sgn_mean/sgn_mean - 2*over_bins_sum_cov[k]/Rsum[k]/sgn_mean);
+		stdev_O[k] = ratio_bin_error(bin_mean[k],bin_mean_sgn,Rsum[k],sgn_mean);
 	}
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 		mean_derived_O[o] = compute_derived_observable(o); jackknife_sum[o] = 0;
 	}
+	std::vector<std::vector<double>> omitted(N_derived_observables);
 	for(j=0;j<Nbins;j++){
 		sgn_meanJ = sgn_varianceJ = 0;
 		for(i=0;i<Nbins;i++) if(i!=j) sgn_meanJ += bin_mean_sgn[i]; sgn_meanJ /= (Nbins-1);
@@ -68,17 +116,18 @@ void process_single_run(){
 		}
 		for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 			jackknife_O[o] = compute_derived_observable(o);
+			omitted[o].push_back(jackknife_O[o]);
 			jackknife_sum[o] += (jackknife_O[o] - mean_derived_O[o])*(jackknife_O[o] - mean_derived_O[o]);
 		}
 	}
-	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)) stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins);
+	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)) stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins) * bin_error_factor(omitted[o].data(),Nbins);
 	for(k=0;k<N_all_observables;k++) if(valid_observable[k]) mean_O[k] = mean_O_backup[k];
 }
 
 void printout_single_run(){
 	std::cout << std::setprecision(9); int i,k,o=0;
 	std::cout << "mean(sgn(W)) = " << sgn_mean << std::endl;
-	std::cout << "std.dev.(sgn(W)) = " << sqrt(sgn_variance) << std::endl;
+	std::cout << "std.dev.(sgn(W)) = " << sqrt(sgn_variance) * bin_error_factor(bin_mean_sgn,Nbins) << std::endl;
 	if(qmax_achieved) std::cout << std::endl << "Warning: qmax = " << qmax << " was achieved. The results may be incorrect. The qmax parameter should be increased." << std::endl;
 	for(i=0;i<Ncycles;i++) if(!cycles_used[i]) std::cout << "Warning: cycle No. " << i << " of length " << cycle_len[i] << " was not used" << std::endl;
 	std::cout << "mean(q) = " << meanq << std::endl;
@@ -106,18 +155,30 @@ double gathered_bin_mean[N_all_observables][Nbins];
 int main(int argc, char* argv[]){
 #ifdef SAVE_UNFINISHED_CALCULATION
 	signal(SIGTERM,signalHandler);
+#ifdef SIGUSR1
+	// Open MPI can forward SIGUSR1 without terminating the job.
+	signal(SIGUSR1,signalHandler);
 #endif
-	int i, j, k, o=0; divdiff_init();
-	MPI_Init(&argc,&argv);
+#endif
+	int i, j, k, o=0;
+
+#if !defined(OMPI_MAJOR_VERSION) || OMPI_MAJOR_VERSION != 5
+    if (std::getenv("PMR_LOCAL_OPENMPI")) {
+        std::cerr << "The local launcher requires an Open MPI 5 build.\n";
+        return 1;
+    }
+#endif
+    if (MPI_Init(&argc,&argv) != 0) return 1;
+	divdiff_init();
 	MPI_Comm_rank(MPI_COMM_WORLD,&mpi_rank);
 	MPI_Comm_size(MPI_COMM_WORLD,&mpi_size);
 	if(steps < Nbins*stepsPerMeasurement){
 		std::cout << "Error: steps cannot be smaller than Nbins*stepsPerMeasurement." << std::endl;
-		MPI_Finalize(); exit(1);
+		divdiff_clear_up(); return finish_mpi(1);
 	}
 	if(N == 0){
 		std::cout << "Error: no particles found. At least one particle must be described by the Hamiltonian." << std::endl;
-		MPI_Finalize(); exit(1);
+		divdiff_clear_up(); return finish_mpi(1);
 	}
 	if(mpi_rank == 0) resume_calc = check_QMC_data();
 	MPI_Barrier(MPI_COMM_WORLD);
@@ -127,7 +188,8 @@ int main(int argc, char* argv[]){
 	start_time = MPI_Wtime();
 	if(resume_calc){ load_QMC_data(); init_basic(); } else init();
 	MPI_Barrier(MPI_COMM_WORLD);
-	compute(); process_single_run();
+	if(!compute()) { divdiff_clear_up(); return finish_mpi(0); }
+	process_single_run();
 	MPI_Barrier(MPI_COMM_WORLD);
 	if(mpi_rank == 0){
 		std::cout << std::endl;
@@ -140,7 +202,7 @@ int main(int argc, char* argv[]){
 	if(mpi_size>4){
 		if(mpi_rank == 0) std::cout << "Testing thermalization" << std::endl << std::endl;
 		MPI_Barrier(MPI_COMM_WORLD);
-		double* gathered_mean = new double[mpi_size]; double gathered_stdev, mean_mean, std_mean; sgn_stdev = sqrt(sgn_variance);
+		double* gathered_mean = new double[mpi_size]; double gathered_stdev, mean_mean, std_mean; sgn_stdev = sqrt(sgn_variance) * bin_error_factor(bin_mean_sgn,Nbins);
 		MPI_Gather(&sgn_mean,1,MPI_DOUBLE,gathered_mean,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
 		MPI_Reduce(&sgn_stdev,&gathered_stdev,1,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
 		if(mpi_rank == 0){
@@ -199,7 +261,7 @@ int main(int argc, char* argv[]){
 		for(i=0;i<Nbins;i++) sgn_variance += (gathered_bin_mean_sgn[i] - sgn_mean)*(gathered_bin_mean_sgn[i] - sgn_mean); sgn_variance /= (Nbins*(Nbins-1));
 		std::cout << std::setprecision(9);
 		std::cout << "Total mean(sgn(W)) = " << sgn_mean << std::endl;
-		std::cout << "Total std.dev.(sgn(W)) = " << sqrt(sgn_variance) << std::endl;
+		std::cout << "Total std.dev.(sgn(W)) = " << sqrt(sgn_variance) * bin_error_factor(gathered_bin_mean_sgn,Nbins) << std::endl;
 	}
 	for(k=0;k<N_all_observables;k++) if(valid_observable[k]){
 		MPI_Reduce(bin_mean[k],gathered_bin_mean[k],Nbins,MPI_DOUBLE,MPI_SUM,0,MPI_COMM_WORLD);
@@ -210,7 +272,7 @@ int main(int argc, char* argv[]){
 			for(i=0;i<Nbins;i++) over_bins_sum[k] += (gathered_bin_mean[k][i] - Rsum[k])*(gathered_bin_mean[k][i] - Rsum[k]); over_bins_sum[k] /= (Nbins*(Nbins-1));
 			for(i=0;i<Nbins;i++) over_bins_sum_cov[k] += (gathered_bin_mean[k][i] - Rsum[k])*(gathered_bin_mean_sgn[i] - sgn_mean); over_bins_sum_cov[k] /= (Nbins*(Nbins-1));
 			mean_O[k] = Rsum[k]/sgn_mean*(1 + sgn_variance/sgn_mean/sgn_mean) - over_bins_sum_cov[k]/sgn_mean/sgn_mean;
-			stdev_O[k] = fabs(Rsum[k]/sgn_mean)*sqrt(over_bins_sum[k]/Rsum[k]/Rsum[k] + sgn_variance/sgn_mean/sgn_mean - 2*over_bins_sum_cov[k]/Rsum[k]/sgn_mean);
+			stdev_O[k] = ratio_bin_error(gathered_bin_mean[k],gathered_bin_mean_sgn,Rsum[k],sgn_mean);
 			std::cout << "Total mean(O) = " << mean_O[k] << std::endl;
 			std::cout << "Total std.dev.(O) = " << stdev_O[k] << std::endl;
 		}
@@ -218,6 +280,7 @@ int main(int argc, char* argv[]){
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o) && mpi_rank == 0){
 		mean_derived_O[o] = compute_derived_observable(o); jackknife_sum[o] = 0;
 	}
+	std::vector<std::vector<double>> omitted(N_derived_observables);
 	if(mpi_rank == 0) for(j=0;j<Nbins;j++){
 		sgn_meanJ = sgn_varianceJ = 0;
 		for(i=0;i<Nbins;i++) if(i!=j) sgn_meanJ += gathered_bin_mean_sgn[i]; sgn_meanJ /= (Nbins-1);
@@ -230,11 +293,12 @@ int main(int argc, char* argv[]){
 		}
 		for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 			jackknife_O[o] = compute_derived_observable(o);
+			omitted[o].push_back(jackknife_O[o]);
 			jackknife_sum[o] += (jackknife_O[o] - mean_derived_O[o])*(jackknife_O[o] - mean_derived_O[o]);
 		}
 	}
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o) && mpi_rank == 0){
-		stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins);
+		stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins) * bin_error_factor(omitted[o].data(),Nbins);
 		std::cout << "Total of derived observable: " << name_of_derived_observable(o) << std::endl;
 		std::cout << "Total mean(O) = " << mean_derived_O[o] << std::endl;
 		std::cout << "Total std.dev.(O) = " << stdev_derived_O[o] << std::endl;
@@ -244,7 +308,6 @@ int main(int argc, char* argv[]){
 		elapsed_time = MPI_Wtime()-start_time;
 		std::cout << std::endl << "Wall-clock time = " << elapsed_time << " seconds" << std::endl;
 	}
-	MPI_Finalize();
 	divdiff_clear_up();
-	return 0;
+	return finish_mpi(0);
 }

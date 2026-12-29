@@ -104,7 +104,7 @@ int main(int argc, char* argv[]){
 	for(i=0;i<Nbins;i++) sgn_variance += (bin_mean_sgn[i] - sgn_mean)*(bin_mean_sgn[i] - sgn_mean); sgn_variance /= (Nbins*(Nbins-1));
 	std::cout << std::setprecision(9);
 	std::cout << "mean(sgn(W)) = " << sgn_mean << std::endl;
-	std::cout << "std.dev.(sgn(W)) = " << sqrt(sgn_variance) << std::endl;
+	std::cout << "std.dev.(sgn(W)) = " << sqrt(sgn_variance) * bin_error_factor(bin_mean_sgn,Nbins) << std::endl;
 #ifdef TIMED_BLOCK
 	timed_block_report();
 #endif
@@ -118,7 +118,7 @@ int main(int argc, char* argv[]){
 		for(i=0;i<Nbins;i++) over_bins_sum[k] += (bin_mean[k][i] - Rsum[k])*(bin_mean[k][i] - Rsum[k]); over_bins_sum[k] /= (Nbins*(Nbins-1));
 		for(i=0;i<Nbins;i++) over_bins_sum_cov[k] += (bin_mean[k][i] - Rsum[k])*(bin_mean_sgn[i] - sgn_mean); over_bins_sum_cov[k] /= (Nbins*(Nbins-1));
 		mean_O[k] = Rsum[k]/sgn_mean*(1 + sgn_variance/sgn_mean/sgn_mean) - over_bins_sum_cov[k]/sgn_mean/sgn_mean;
-		stdev_O[k] = fabs(Rsum[k]/sgn_mean)*sqrt(over_bins_sum[k]/Rsum[k]/Rsum[k] + sgn_variance/sgn_mean/sgn_mean - 2*over_bins_sum_cov[k]/Rsum[k]/sgn_mean);
+		stdev_O[k] = ratio_bin_error(bin_mean[k],bin_mean_sgn,Rsum[k],sgn_mean);
 		std::cout << "mean(O) = " << mean_O[k] << std::endl;
 		std::cout << "std.dev.(O) = " << stdev_O[k] << std::endl;
 #ifdef MEASURE_CUSTOM_OBSERVABLES
@@ -143,6 +143,7 @@ int main(int argc, char* argv[]){
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 		mean_derived_O[o] = compute_derived_observable(o); jackknife_sum[o] = 0;
 	}
+	std::vector<std::vector<double>> omitted(N_derived_observables);
 	for(j=0;j<Nbins;j++){
 		sgn_meanJ = sgn_varianceJ = 0;
 		for(i=0;i<Nbins;i++) if(i!=j) sgn_meanJ += bin_mean_sgn[i]; sgn_meanJ /= (Nbins-1);
@@ -155,10 +156,11 @@ int main(int argc, char* argv[]){
 		}
 		for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 			jackknife_O[o] = compute_derived_observable(o);
+			omitted[o].push_back(jackknife_O[o]);
 			jackknife_sum[o] += (jackknife_O[o] - mean_derived_O[o])*(jackknife_O[o] - mean_derived_O[o]);
 		}
 	}
-	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)) stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins);
+	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)) stdev_derived_O[o] = sqrt(jackknife_sum[o]*(Nbins-1)/Nbins) * bin_error_factor(omitted[o].data(),Nbins);
 	for(o=0;o<N_derived_observables;o++) if(valid_derived_observable(o)){
 		std::cout << "Derived observable: " << name_of_derived_observable(o) << std::endl;
 		std::cout << "mean(O) = " << mean_derived_O[o] << std::endl;

@@ -1,6 +1,7 @@
 """Differential tests against a Git revision. Run from any directory with Python 3."""
 import argparse
 import filecmp
+import math
 import os
 from pathlib import Path
 import shutil
@@ -78,6 +79,75 @@ def run(args, wd, stdout=sp.DEVNULL):
     sp.run(args, cwd=wd, check=True, stdout=stdout)
 
 
+def inflation(values):
+    """Independent reference for the paired, monotone autocovariance correction."""
+    n = len(values)
+    if n < 16:
+        return 1.0
+    mean = values[0] + math.fsum(v - values[0] for v in values) / n
+    y = [v - mean for v in values]
+    cov = [math.fsum(a * b for a, b in zip(y, y[k:])) for k in range(n // 4 + 1)]
+    if cov[0] <= 0 or cov[1] <= 1.96 * cov[0] / math.sqrt(n):
+        return 1.0
+    pairs = []
+    for a, b in zip(cov[::2], cov[1::2]):
+        if a + b <= 0:
+            break
+        pairs.append(min(a + b, pairs[-1]) if pairs else a + b)
+    return math.sqrt(2 * sum(pairs) / cov[0] - 1)
+
+
+def expected_errors(stock):
+    rows = (stock / "bins_281.txt").read_text().splitlines()[1:]
+    sign, _, _, *obs = zip(*(map(float, row.split()) for row in rows))
+    n = len(sign)
+    avg = math.fsum(sign) / n
+
+    def sem(x):
+        return math.sqrt(math.fsum(v*v for v in x) / (n * (n - 1))) * inflation(x)
+
+    yield sem([s - avg for s in sign])
+    for col in obs:
+        ratio = math.fsum(col) / math.fsum(sign)
+        yield sem([(v - ratio*s) / avg for v, s in zip(col, sign)])
+
+    # The stock run records the full and leave-one-out derived estimators.
+    derived = {}
+    for row in (stock / "derived.txt").read_text().splitlines():
+        key, full, value = row.split()
+        derived.setdefault(key, (float(full), []))[1].append(float(value))
+    for full, values in derived.values():
+        if len(values) != n:
+            raise RuntimeError("missing jackknife samples")
+        ss = math.fsum((v - full)**2 for v in values)
+        yield math.sqrt(ss * (n - 1) / n) * inflation(values)
+
+
+def check_output(stock, expected, actual):
+    # Only the error values changed convention. Compare all other output exactly.
+    def split(log):
+        lines, errors = [], []
+        for line in log.splitlines(keepends=True):
+            if line.startswith(("std.dev.(sgn(W)) = ", "std.dev.(O) = ")):
+                label, value = line.split(" = ")
+                errors.append(float(value))
+                line = label + "\n"
+            lines.append(line)
+        return lines, errors
+
+    old, _ = split(expected)
+    new, got = split(actual)
+    if old != new:
+        raise RuntimeError("stdout differs outside uncertainty estimates")
+    ref = list(expected_errors(stock))
+    if len(got) != len(ref):
+        raise RuntimeError("wrong number of uncertainty estimates")
+    for i, (a, b) in enumerate(zip(got, ref)):
+        # stdout has nine significant digits.
+        if not (math.isfinite(a) and a >= 0 and math.isclose(a, b, rel_tol=6e-9, abs_tol=1e-13)):
+            raise RuntimeError(("std.dev.", i, a, b))
+
+
 def compare(case, tmp, args):
     model, options = CASES[case]
     wd = tmp / case
@@ -113,6 +183,12 @@ def compare(case, tmp, args):
             if name == "mainQMC.hpp":
                 src = instrument(src)
             if name == "PMRQMC.cpp":
+                if variant == "stock":
+                    marker = "jackknife_O[o] = compute_derived_observable(o);"
+                    src = src.replace("double mean_derived_O[", 'std::ofstream derived("derived.txt"); double mean_derived_O[')
+                    src = src.replace(marker, marker + """
+                        derived << std::setprecision(17) << o << " " << mean_derived_O[o]
+                                << " " << jackknife_O[o] << std::endl;""")
                 src = src.replace("divdiff_clear_up();", '''trace << rng;
     std::cout << "counts " << walks << " " << ratios << " " << updates << std::endl;
     divdiff_clear_up();''')
@@ -139,8 +215,7 @@ def compare(case, tmp, args):
         for name in files:
             if not filecmp.cmp(wd / "stock" / name, dest / name, shallow=False):
                 raise RuntimeError((case, variant, name))
-        if log != expected:
-            raise RuntimeError((case, variant, "stdout"))
+        check_output(wd / "stock", expected, log)
         print(case, variant, "PASS", log.split("counts ")[1].strip(), flush=True)
         (dest / "walks.bin").unlink()
     (wd / "stock/walks.bin").unlink()
