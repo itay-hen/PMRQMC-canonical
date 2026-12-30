@@ -43,6 +43,7 @@ All changes are in `mainQMC.hpp` and `PMRQMC.cpp` (the timed block heat bath, it
    - `RB_MAX_WORDS` (default 2e6): limit on the number of words per window length.
 
 5. **Timed block heat bath** (`-DTIMED_BLOCK`, opt-in). See the next section.
+6. **Spin-flip cluster heat bath** (`-DFLIP_CLUSTER`, opt-in). See its section below.
 
 C++17 is needed for `-DDEFECT`; the closed-walk build also compiles with C++11. `beta` must be set in
 `parameters.hpp` (a `-Dbeta=...` flag clashes with a name in `<random>`). The MPI driver `PMRQMC_mpi.cpp` is
@@ -87,6 +88,44 @@ time by a factor between 39 and 63 in one comparison of eight runs each; this is
 chain and the mean expansion order against exact values, and for models whose weight changes sign the mean order
 against a run with the ordinary updates.
 The counter of calls is not checkpointed, and the MPI driver was not tested with the update.
+
+
+## Spin-flip cluster heat bath (`-DFLIP_CLUSTER`)
+
+An optional update for closed walks, in `flip_cluster.hpp`. It is off by default; without the flag the program and its
+random stream are unchanged. It flips spins on space-time clusters and creates and removes single-spin operators while
+doing so, which the other updates do only one operator pair at a time. The construction follows `flip_cluster.hpp` of
+[upmr-qmc](https://github.com/itay-hen/upmr-qmc), whose `general/flip/README.md` gives the argument for its correctness.
+
+The closed walk is lifted to event times as in the timed block heat bath. An operator that flips one spin and whose D
+terms act on that spin only (X, Y, or a combination of the two) has a modulus g that does not depend on the state; it is
+a cut operator. Virtual events are added at rate g on every spin with a cut operator. Cut operators and virtual events
+divide the time circle of the spin into segments. A single Z adds field odds to its segment. A ZZ term bonds two segments
+with probability 1 - exp(-2 |c| dt) when their present orientation is the favourable one. A product of three or more Z
+does the same for all of its segments at once, and then forbids their joint flip if the product is odd. Every other
+operator joins the spins it flips or reads, with the ratio of its moduli as odds. Each cluster is flipped with its
+heat-bath probability, cuts whose two sides differ become cut operators, the others are removed, and the times are
+discarded. With complex coefficients each draw is accepted with the ratio of the |cos| of the phases, as in the timed
+block heat bath.
+
+Options (all `-D` flags): `FLIP_CLUSTER_PERIOD` is the number of ordinary updates between calls (default N);
+`FLIP_CLUSTER_DRAWS` is the number of cluster draws per call, which share one lift (default 1); `FLIP_CLUSTER_ONLY`
+replaces the ordinary updates and is ergodic only when every operator is a cut operator. The update works with the
+composite update, with `-DWORM_UPDATE` and together with `-DTIMED_BLOCK`. It is not implemented for `-DDEFECT`, and it
+stops with an error when the Hamiltonian has no single-spin operator of constant modulus. Operators that are not cut
+operators are never created or removed by it. Large gains are to be expected only for unfrustrated Ising-type couplings
+without longitudinal fields: fields give large clusters a small flip probability, and frustration and multi-spin
+operators make the clusters grow. A run prints one line of counters.
+
+    g++ -O3 -std=c++17 -DFLIP_CLUSTER -o PMRQMC.bin PMRQMC.cpp
+
+`python3 tests/check_flip_cluster.py 12` compares nine cases with exact diagonalization over 12 seeds (four spins with
+fields, frustration and a ZZZ term; the frustrated four-spin transverse-field model at beta 1 and 3; the update alone,
+with the composite update, with the worm update and with the timed block heat bath; a three-spin model with complex
+coefficients, a sign problem and pinned operators, with and without `-DABS_WEIGHTS`). All nine passed, with a largest
+deviation of 2.65 standard errors, and a model without a single-spin operator was refused. With the flag off the output
+for a fixed seed is identical to that of the previous version, with and without `-DTIMED_BLOCK` and `-DWORM_UPDATE`.
+No timing comparison was made in this repository.
 
 ## Staging
 

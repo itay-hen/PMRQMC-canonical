@@ -108,6 +108,9 @@ int main(int argc, char* argv[]){
 #ifdef TIMED_BLOCK
 	timed_block_report();
 #endif
+#ifdef FLIP_CLUSTER
+	flip_cluster_report();
+#endif
 	if(qmax_achieved) std::cout << std::endl << "Warning: qmax = " << qmax << " was achieved. The results may be incorrect. The qmax parameter should be increased." << std::endl;
 	for(i=0;i<Ncycles;i++) if(!cycles_used[i]) std::cout << "Warning: cycle No. " << i << " of length " << cycle_len[i] << " was not used" << std::endl;
 	std::cout << "mean(q) = " << meanq / measurements << std::endl;

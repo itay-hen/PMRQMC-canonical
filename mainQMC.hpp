@@ -672,15 +672,27 @@ double Metropolis(ExExFloat newWeight){
 	return min(1.0,fabs((newWeight/currWeight).get_double()));
 }
 
+#if defined(TIMED_BLOCK) || defined(FLIP_CLUSTER)
+#include "timed_block.hpp"   // opt-in timed block heat bath for closed walks; also provides the time lift
+#endif
+#ifdef FLIP_CLUSTER
+#include "flip_cluster.hpp"  // opt-in spin-flip cluster heat bath for closed walks
+#ifdef FLIP_CLUSTER_ONLY
+#define FLIP_CLUSTER_HOOK { flip_cluster_update(); return; }
+#else
+#define FLIP_CLUSTER_HOOK { static unsigned long long fcalls_ = 0; if(++fcalls_ % (FLIP_CLUSTER_PERIOD) == 0) flip_cluster_update(); }
+#endif
+#else
+#define FLIP_CLUSTER_HOOK
+#endif
 #ifdef TIMED_BLOCK
-#include "timed_block.hpp"   // opt-in timed block heat bath for closed walks
 #ifdef TIMED_BLOCK_ONLY
 #define TIMED_BLOCK_HOOK { timed_block_update(); return; }
 #else
-#define TIMED_BLOCK_HOOK { static unsigned long long calls_ = 0; if(++calls_ % (TIMED_BLOCK_PERIOD) == 0) timed_block_update(); }
+#define TIMED_BLOCK_HOOK { FLIP_CLUSTER_HOOK static unsigned long long calls_ = 0; if(++calls_ % (TIMED_BLOCK_PERIOD) == 0) timed_block_update(); }
 #endif
 #else
-#define TIMED_BLOCK_HOOK
+#define TIMED_BLOCK_HOOK FLIP_CLUSTER_HOOK
 #endif
 
 #ifdef WORM_UPDATE

@@ -55,7 +55,7 @@ def run(name, hfile, beta, flags, seeds):
         sgn.append(float(re.search(r'mean\(sgn\(W\)\) = (\S+)', o).group(1)))
         for m in re.finditer(r'Observable #\d+: (\S+)\nmean\(O\) = (\S+)', o):
             if m.group(1) in vals: vals[m.group(1)].append(float(m.group(2)))
-        m = re.search(r'Timed block update: (.*)', o)
+        m = re.search(r'(?:Flip cluster|Timed block) update: (.*)', o)
         if m: info = m.group(1)
         if 'Warning: qmax' in o: info += ' QMAX-WARNING'
     worst = 0; rows = []
