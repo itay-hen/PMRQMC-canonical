@@ -219,7 +219,17 @@ void redraw(Block& b, State& root, std::vector<Event>& path){
 		normalize(&g[0],d*d); f.swap(g);
 	}
 	int tw = encode(b,twist());
-	w.resize(d); for(int j=0;j<d;j++) w[j] = f[(j^tw)*d+j];
+	w.resize(d);
+    for(int j=0;j<d;j++){
+        w[j] = f[(j^tw)*d+j];
+#ifdef NO_SPIN_FLIP
+        // Condition on the magnetization of the current sector, including
+        // the exterior. The twist alone only fixes the endpoint.
+        State trial = root;
+        decode(b,j,trial);
+        if(trial.count()!=root.count()) w[j]=0;
+#endif
+    }
 	int h = draw(w), x = h^tw;
 	table.assign((mat.size()+1)*d,0.0); table[h] = 1;
 	for(size_t k=0;k<mat.size();k++){
@@ -254,6 +264,9 @@ std::complex<double> product(const State& root, const std::vector<Event>& path){
 } // namespace timed_block
 
 void timed_block_update(){ // one lift, TIMED_BLOCK_DRAWS block draws, then back to the PMR configuration
+    // The timed kernel reserves two slots. Apply the same support
+    // restriction to its input when other kernels can fill those slots.
+    if(q+2>=qmax){ qmax_achieved=1; return; }
 	using namespace timed_block;
 	if(!ready) setup();
 	if(blocks.empty()) return;

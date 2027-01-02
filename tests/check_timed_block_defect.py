@@ -45,7 +45,7 @@ def exact(path, beta, tau, single_flips):
 
 REFERENCE = {}
 
-def run(name, hfile, beta, word, tau, flags, seeds, single_flips=False):
+def run(name, hfile, beta, word, tau, flags, seeds, single_flips=False, proposal=None):
     d = tempfile.mkdtemp()
     try:
         for f in os.listdir(ROOT):
@@ -54,7 +54,15 @@ def run(name, hfile, beta, word, tau, flags, seeds, single_flips=False):
         open(os.path.join(d, 'parameters.hpp'), 'w').write(re.sub(r'#define beta .*', '#define beta   %r' % beta, p))
         subprocess.run([CXX, '-O3', '-std=c++11', '-w', '-o', 'prepare.bin', 'prepare.cpp'], cwd=d, check=True)
         subprocess.run(['./prepare.bin', hfile], cwd=d, check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([CXX, '-O3', '-std=c++17', '-w', '-DEXACTLY_REPRODUCIBLE', '-DDEFECT'] + flags.split() + ['-o', 'q.bin', 'PMRQMC.cpp'], cwd=d, check=True)
+        extra = []
+        if proposal:
+            # Fail if the new kernel never changes the configuration.
+            path = os.path.join(d, 'PMRQMC.cpp')
+            src = open(path).read()
+            assert src.count('double last_ckpt =') == 1
+            open(path, 'w').write(src.replace('double last_ckpt =', 'if(!v37_changes) return 9; double last_ckpt ='))
+            extra = ['-DPMR_V37', '-I', proposal, os.path.join(proposal, 'closed_proposal.cpp')]
+        subprocess.run([CXX, '-O3', '-std=c++17', '-w', '-DEXACTLY_REPRODUCIBLE', '-DDEFECT'] + flags.split() + extra + ['-o', 'q.bin', 'PMRQMC.cpp'], cwd=d, check=True)
         def one(s):
             w = os.path.join(d, 'r%d' % s); os.mkdir(w); open(os.path.join(w, 'defect.txt'), 'w').write(word + '\n')
             out = subprocess.run([os.path.join(d, 'q.bin'), str(s)], cwd=w, check=True, capture_output=True, text=True).stdout
@@ -85,6 +93,12 @@ if __name__ == '__main__':
     seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 8
     ex = os.path.join(ROOT, 'examples'); tb = os.path.join(ROOT, 'tests', 'timed_block')
     chain = os.path.join(ROOT, 'examples_canonical', 'tfim8_stage', 'H.txt')
+    if len(sys.argv) > 2:
+        lib = os.path.abspath(sys.argv[2])
+        flags = '-DTsteps=10000 -Dsteps=150000 -DstepsPerMeasurement=2'
+        good = [run('tfim4 tau=X1 v37 ' + mix, ex + '/H_tfim4.txt', 1.0, '1', [1],
+                    flags + ' ' + mix, seeds, True, lib) for mix in ('', '-DTIMED_BLOCK')]
+        sys.exit(0 if all(good) else 1)
     base = '-DTsteps=100000 -Dsteps=2000000'; mix = '-DTIMED_BLOCK ' + base
     only = '-DTIMED_BLOCK -DTIMED_BLOCK_ONLY -DTsteps=2000 -Dsteps=100000 -DstepsPerMeasurement=1'
     # word = operator indices as in defect.txt; tau = the 0-based qubits it flips

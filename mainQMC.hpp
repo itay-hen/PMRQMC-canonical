@@ -1,3 +1,6 @@
+#ifdef PMR_V37
+#include "spin_half.hpp"
+#endif
 //
 // This program implements Permutation Matrix Representation Quantum Monte Carlo for arbitrary spin-1/2 Hamiltonians.
 //
@@ -695,6 +698,72 @@ double Metropolis(ExExFloat newWeight){
 #define TIMED_BLOCK_HOOK FLIP_CLUSTER_HOOK
 #endif
 
+#ifdef PMR_V37
+unsigned long long v37_changes=0;
+// Select independently of the current configuration. Keep the host
+// absolute-real weight, finite-order cutoff, and any fixed root sector.
+void v37_update(){
+    int sector=-1;
+#ifdef NO_SPIN_FLIP
+    sector=int(lattice.count());
+#endif
+    static const auto model=pmr37::spin_model(N,Nop,P_matrix,D0_size,D0_product,D0_coeff,
+                               D_size,D_product,D_coeff);
+    static const bool real=model.is_real();
+    static thread_local std::unique_ptr<pmr37::SpinHalf> native;
+    if(!native || native->sector()!=sector || native->inverse_temperature()!=beta)
+        native.reset(new pmr37::SpinHalf(model,beta,sector));
+    auto& engine=*native;
+    pmr37::List root(N), word(Sq,Sq+q);
+    for(int i=0;i<N;++i) root[i]=lattice[i];
+    const auto previous=lattice;
+    const auto old_word=word;
+#ifdef DEFECT
+    // Mark a uniformly random prefix. Require it to close and keep
+    // the rest of the word fixed so the defect displacement is unchanged.
+    int cut=std::uniform_int_distribution<int>(0,q)(rng);
+    std::bitset<N> delta;
+    for(int i=0;i<cut;i++) delta ^= P_matrix[Sq[i]];
+    if(delta.any()) return;
+    word.resize(cut);
+#endif
+    double correction;
+    const auto seed=std::uint64_t(rng())<<32;
+    if(!engine.draw(root,word,seed^rng(),correction,pmr37::host_move)) return;
+#ifdef DEFECT
+    word.insert(word.end(),old_word.begin()+cut,old_word.end());
+    // Include selection of the reverse mark at the new prefix length.
+    correction+=std::log((q+1.)/(word.size()+1.));
+#endif
+    if(word.size()>=qmax){ qmax_achieved=1; return; }
+    auto proposal=lattice;
+    for(int i=0;i<N;++i) proposal[i]=root[i];
+#ifdef NO_SPIN_FLIP
+    if(proposal.count()!=previous.count()) return;
+#endif
+    double before=currWeight.log_magnitude();
+    lattice=z=proposal;
+    q=int(word.size()); std::copy(word.begin(),word.end(),Sq);
+    auto weight=GetWeight();
+    // For the ordinary real trace the inner transition already samples
+    // the exact physical weight. Only different measures need a correction.
+#if defined(DEFECT) || defined(ENERGY_TABLE)
+    const bool exact=false;
+#elif defined(ABS_WEIGHTS)
+    const bool exact=true;
+#else
+    const bool exact=real;
+#endif
+    if(exact || std::log(val(rng)) < weight.log_magnitude()-before+correction){
+        currWeight=weight;
+        ++v37_changes;
+    }else{
+        lattice=z=previous;
+        q=int(old_word.size()); std::copy(old_word.begin(),old_word.end(),Sq);
+        currWeight=GetWeight();
+    }
+}
+#endif
 #ifdef WORM_UPDATE
 
 #define WORM_BREAK_PROBABILITY 0.1
@@ -838,6 +907,9 @@ void worm_update(){  // employing worm update in addition to other updates
 			}
 		}
 	} else if(distance_from_identity==0){ // flip of a random spin
+#ifdef NO_SPIN_FLIP
+		return; // same restriction as in the ordinary update
+#endif
 		p = diceN(rng);	lattice.flip(p); newWeight = UpdateWeight();
 		if(val(rng) < Metropolis(newWeight)) currWeight = newWeight;
 			else { lattice.flip(p); currWeight = UpdateWeight();}
@@ -847,6 +919,9 @@ void worm_update(){  // employing worm update in addition to other updates
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); }
 	TIMED_BLOCK_HOOK
+#ifdef PMR_V37
+    if(val(rng)<.125){ v37_update(); return; }
+#endif
 	do worm_update(); while(distance_from_identity);
 }
 
@@ -855,6 +930,9 @@ void update(){
 void update(){
 	if(save_data_flag){ save_QMC_data(); exit(0); };
 	TIMED_BLOCK_HOOK
+#ifdef PMR_V37
+    if(val(rng)<.125){ v37_update(); return; }
+#endif
 	int i,m,p,r,u,oldq,cont; double oldE, oldE2, v = Nop>0 ? val(rng) : 1; ExExFloat newWeight; double Rfactor;
 	if(v < 0.8){ // composite update
 		Rfactor = 1; oldq = q; memcpy(Sq_backup,Sq,q*sizeof(int)); memcpy(cycles_used_backup,cycles_used,Ncycles*sizeof(int));
